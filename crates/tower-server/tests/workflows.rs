@@ -1755,3 +1755,16 @@ async fn cancel_and_timeout_kill_the_commands_whole_process_group() {
         "the timeout left the shell's child running"
     );
 }
+
+#[tokio::test]
+async fn a_finished_run_of_a_removed_workflow_still_shows() {
+    let ctx = common::boot().await;
+    apply(&ctx, &exec_only("gone", r#"["true"]"#, "")).await;
+    let run = start(&ctx, "gone", json!({})).await;
+    settle_exec(&ctx, &run, "run").await;
+    assert_eq!(reload(&ctx, &run).await.state, RunState::Completed);
+    workflows::remove(&ctx.state, "gone", T0).await.unwrap();
+    let shown = workflows::show_run(&ctx.state, &run.id).await.unwrap();
+    assert_eq!(shown["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["exec"], json!({}));
+}
