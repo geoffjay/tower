@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: Workflows — graphs of jobs, routed by outcomes, driven by the event log
-description: "Accepted: a workflow is a versioned graph of job nodes. Edges route on a node's reported outcome, with fan-out, join, and bounded loops. Each step hands a bounded summary (and its artifacts) to the next. Runs start manually, from a schedule, or from an event. An in-process engine follows the events table from a durable cursor. A2A is not needed inside one deployment. Exec nodes and on-demand agents are follow-ups."
+description: "Accepted: a workflow is a versioned graph of job and exec nodes. Edges route on a node's outcome, with fan-out, join, and bounded loops. Each step hands a bounded summary (and its artifacts) to the next. Runs start manually, from a schedule, or from an event. An in-process engine follows the events table from a durable cursor. A2A is not needed inside one deployment. Exec nodes (argv on the tower host, exit code → outcome) are built (2026-12-03); remote exec and on-demand agents are follow-ups."
 tags:
   - decision
   - workflows
@@ -112,14 +112,43 @@ What tower had before this decision (2026-11-04, code at migration 0006):
   `lease_s`, and `max_attempts`. Untargeted jobs are never auto-assigned
   ([§5.2.2](../concepts/design/05-core-objects.md)), so the definition must
   name an agent or a mapping to one.
-- **`exec`** (follow-up, not in phase 7): tower would run a command (argv,
-  never a shell string) on the coordinator, with a timeout. Template values
-  would go into argv elements only. Exit 0 would complete the step and
-  parse stdout as JSON into `data` (other stdout becoming `summary`); a
-  non-zero exit would fail the step with the stderr tail as `error`. A tool
-  step is not an agent process, so the herdr-only rule for agents would
-  still hold. An `exec` node runs commands as the server's user, which is
-  one reason defining workflows is operator-only from the start.
+- **`exec`** (built 2026-12-03, geoffjay/tower#76): tower runs a command
+  on the tower host as the server's user, outside the engine lock. Fields:
+  `command` (argv, required, never a shell string; `["sh", "-c", "…"]`
+  is still possible), `cwd` (optional, absolute after rendering; absent =
+  the server's working directory), `env` (added to the server's
+  environment), `timeout_s` (default 300, 1..=86,400), and
+  `exit_outcomes = { 0 = "ok", 3 = "none" }` (exit code → outcome; its
+  values are the node's outcomes, so `outcomes` is refused on exec
+  nodes). `title` is allowed; `agent`, `prompt`, `outcomes`, `context`,
+  `pre_run`, `post_run`, `lease_s`, `max_attempts`, and `priority` are
+  refused. Templates work in every `command` element, `cwd`, and `env`
+  value, with the same scope as prompts; they go into argv elements only.
+  - **Exit code**: a mapped code completes the step with that outcome;
+    exit 0 not in the map completes it with no outcome; an unmapped
+    non-zero exit fails it with `exit <n>: <stderr tail>` (last 4 KB of
+    stderr). A signal, a spawn error, or the timeout (the process is
+    killed: `timed out after <n> s`) fail it too. The outcome always
+    comes from the exit code.
+  - **stdout**: a JSON object with a string `summary` gives the step's
+    `summary` and `data`; other stdout gives `summary` = stdout cut to
+    2,000 characters, and JSON with no `summary` becomes `data` when it
+    is at most 16 KB. stdout (up to 1 MiB) is also kept as an artifact
+    named `stdout`.
+  - **Record job**: an artifact needs a task row, so when the command
+    ends tower writes a closed job with the step's job id (origin
+    `workflow`, no owner, never dispatched) holding the result, then the
+    `stdout` artifact, then the `task.completed`/`task.failed` event. The
+    consumer closes the step from that event like any job step.
+  - **Cancel and restart**: canceling the run kills a running command and
+    writes no result. A running exec step whose process is gone after a
+    server restart fails with `exec interrupted: the server restarted`;
+    it is not run again (commands may not be idempotent).
+
+  A tool step is not an agent process, so the herdr-only rule for agents
+  still holds. Running commands as the server's user is one reason
+  defining workflows is operator-only. Running on a remote machine through
+  the node agent is a follow-up.
 
 Also not in phase 7: a human `gate` node (a `question` to `me` whose
 answer picks the edge), and an `a2a` node (delegation to a foreign A2A
@@ -359,8 +388,8 @@ CREATE TABLE event_consumers (
 ```
 
 `workflow_steps.result` repeats the job's `tasks.result` on purpose: the
-snapshot is fixed when the step closes, and a future `exec` step reads the
-same way. The old `artifacts.content_path` design (files under
+snapshot is fixed when the step closes, and an `exec` step reads the same
+way, through its record job ([§2](#2-node-kinds)). The old `artifacts.content_path` design (files under
 `artifacts/`) is dropped with `Paths::artifacts_dir`: artifacts are small
 text, and one database file stays the whole backup.
 
@@ -478,6 +507,29 @@ match = { to = "blocked" }
 input = { agent = "{{ event.subject_id }}" }
 ```
 
+An exec node, for shape (exit 3 means "nothing to do"):
+
+```toml
+[[nodes]]
+id = "window"
+kind = "exec"
+command = ["scripts/window.sh", "--since", "{{ input.since }}"]
+cwd = "/srv/digest"
+env = { DIGEST_RUN = "{{ run.id }}" }
+timeout_s = 60
+exit_outcomes = { 0 = "ok", 3 = "none" }
+
+[[edges]]
+from = "window"
+to = "aggregate"
+on = "ok"
+
+[[edges]]
+from = "window"
+to = "report-failure"
+on = "failed"
+```
+
 `kind = "job"` on a node is the default and may be omitted.
 
 ### 10. Surfaces
@@ -540,7 +592,8 @@ input = { agent = "{{ event.subject_id }}" }
    starting point; revisit when an orchestrator role exists
    ([§17.8](../concepts/design/17-open-questions.md)).
 3. **Jobs only in the first iteration.** `exec` nodes are a documented
-   follow-up ([§2](#2-node-kinds)).
+   follow-up ([§2](#2-node-kinds)). Amended 2026-12-03: exec built
+   (geoffjay/tower#76).
 4. **Caps**: summary 2,000 characters, `data` 16 KB, artifact 1 MiB, with
    a per-node `context` list. A starting point, recorded here so a change
    is a decision change.
@@ -565,6 +618,6 @@ input = { agent = "{{ event.subject_id }}" }
   step). `schedules` gains workflow firing and the managed-row guard.
 - A new server module `workflows` ([§9](../concepts/design/09-server-modules.md)),
   started from `serve.rs` next to the pump and the sweeper.
-- Follow-ups: `exec` nodes, on-demand agents for workflow jobs, webhook
-  triggers, gate nodes, TUI and web views of runs, branch expressions, the
-  operator agent's (`agent/`) workflow tool.
+- Follow-ups: remote exec through the node agent, on-demand agents for
+  workflow jobs, webhook triggers, gate nodes, TUI and web views of runs,
+  branch expressions, the operator agent's (`agent/`) workflow tool.

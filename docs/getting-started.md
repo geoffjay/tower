@@ -473,6 +473,35 @@ it. Edges fire on an outcome, on `completed` (the default), or on
 an earlier node needs `max_visits` on one of its nodes. A failed step
 with no `failed` edge fails the run and cancels its other open jobs.
 
+A step that needs no model is an **exec** node: tower runs the command
+(an argv list, never a shell string) on its own host with a timeout, and
+the exit code picks the outcome:
+
+```toml
+[[nodes]]
+id = "window"
+kind = "exec"
+command = ["sh", "-c", "scripts/window.sh --since {{ input.since }}"]
+cwd = "/srv/digest"                    # optional, absolute
+env = { DIGEST_RUN = "{{ run.id }}" }  # added to the server's environment
+timeout_s = 60                         # default 300, at most 86400
+exit_outcomes = { 0 = "ok", 3 = "none" }
+
+[[edges]]
+from = "window"
+to = "aggregate"
+on = "ok"
+```
+
+An unmapped non-zero exit, a signal, or the timeout fails the step
+(`exit 2: <stderr tail>`), and it follows a `failed` edge like a job.
+stdout that is a JSON object with a string `summary` gives the step's
+`summary` and `data`; other stdout becomes the summary (cut to 2,000
+characters). The full stdout is an artifact named `stdout` on the step's
+job. Exec nodes name no agent, so a workflow of only exec nodes claims
+none. `tower workflow show` and `tower run show` print them as
+`exec <command>`.
+
 Runs start by hand, or from triggers in the definition:
 
 ```toml

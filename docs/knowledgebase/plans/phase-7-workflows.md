@@ -160,7 +160,9 @@ and 0009.
 
 ## Backlog (follow-ups from the decision)
 
-- `exec` nodes (argv command on the coordinator, stdout JSON → `data`).
+- ~~`exec` nodes (argv command on the coordinator, stdout JSON → `data`).~~
+  Done 2026-12-03 ([decision §2](../decisions/workflows.md#2-node-kinds),
+  geoffjay/tower#76). Remote exec through the node agent stays open.
 - On-demand agents for workflow jobs: start a defined-but-stopped agent
   when its step's job is due ([concept](../concepts/on-demand-agents.md)).
 - Webhook triggers with signature verification (Linear, GitHub).

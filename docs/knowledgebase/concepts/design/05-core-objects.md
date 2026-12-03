@@ -303,9 +303,13 @@ degraded`, `last_seen_at`. Local machine is always present (`local`).
 Decision: [workflows](../../decisions/workflows.md) — its §3–§6 are
 normative for routing, hand-off, triggers, and the engine.
 
-- **Workflow**: a named graph of `job` nodes and edges, stored in
+- **Workflow**: a named graph of nodes and edges, stored in
   versions (`tower workflow apply <file.toml>` adds one when the
-  definition changed). Enabled or disabled. Operator-defined only.
+  definition changed). Enabled or disabled. Operator-defined only. A node
+  is a `job` (a job for an agent) or an `exec` (a command tower runs on
+  its own host, argv only, with a timeout; its exit code picks the
+  outcome through `exit_outcomes`, [decision §2](../../decisions/workflows.md#2-node-kinds)).
+  Exec nodes name no agent, so a run claims none for them.
 - **Run**: one execution of one version, with an `input` object and its
   trigger (manual, schedule, event). A run's id is the `context_id` of
   every job it creates (A2A context grouping).
@@ -329,7 +333,10 @@ RunState:  waiting ──► running ──► completed
 - **Step**: one execution of one node; a loop visit is a new step
   (`visit` + 1, at most the node's `max_visits`). A job step owns exactly
   one job (origin `workflow`), reserved for the node's agent — static, or
-  mapped from an earlier node's outcome.
+  mapped from an earlier node's outcome. An exec step has no agent; when
+  its command ends tower writes a closed **record job** with the step's
+  job id (no owner, never dispatched) that holds the result and the
+  `stdout` artifact.
 
 ```
 StepState:  pending ──► ready ──► running ──► completed
