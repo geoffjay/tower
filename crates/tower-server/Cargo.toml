@@ -45,6 +45,10 @@ hmac = "0.12"
 sha2 = "0.10"
 tower-web = { workspace = true }
 
+# exec steps kill their whole process group on timeout and cancel (no `unsafe`)
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", default-features = false, features = ["signal"] }
+
 [lints]
 workspace = true
 

@@ -16,6 +16,11 @@ use tower_core::{EventKind, TowerError};
 pub const SUMMARY_MAX_CHARS: usize = 2_000;
 pub const DATA_MAX_BYTES: usize = 16 * 1024;
 
+/// An exec node's timeout when it sets none, and the largest it may set
+/// (decision §2).
+pub const EXEC_DEFAULT_TIMEOUT_S: u64 = 300;
+pub const EXEC_MAX_TIMEOUT_S: u64 = 86_400;
+
 /// A validated workflow graph.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,10 +84,12 @@ pub enum Trigger {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
-    /// A job reserved for an agent (the only kind in phase 7; `exec` is a
-    /// follow-up, decision §2).
+    /// A job reserved for an agent.
     #[default]
     Job,
+    /// A command tower runs on its own host; the exit code picks the
+    /// outcome (decision §2).
+    Exec,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -104,8 +111,12 @@ pub struct Node {
     /// Job title; defaults to `<workflow>: <node>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    pub agent: AgentRef,
-    pub prompt: String,
+    /// Job nodes only (required there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentRef>,
+    /// Job nodes only (required there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outcomes: Vec<String>,
     /// Nodes whose latest summaries the job carries; default: the nodes of
@@ -127,6 +138,46 @@ pub struct Node {
     pub lease_s: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_attempts: Option<i64>,
+    /// Exec nodes only: the argv (never a shell string); every element is a
+    /// template.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// Exec nodes only: the working directory, absolute after rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Exec nodes only: added to the server's environment; values are
+    /// templates.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Exec nodes only: seconds before the process is killed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
+    /// Exec nodes only: exit code (as a string key, TOML `{ 0 = "ok" }`) →
+    /// outcome. Its values are the node's outcomes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exit_outcomes: BTreeMap<String, String>,
+}
+
+impl Node {
+    /// The outcomes edges and agent maps may name: a job's `outcomes`, an
+    /// exec node's distinct `exit_outcomes` values.
+    pub fn declared_outcomes(&self) -> Vec<&str> {
+        match self.kind {
+            NodeKind::Job => self.outcomes.iter().map(String::as_str).collect(),
+            NodeKind::Exec => self
+                .exit_outcomes
+                .values()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// The exec node's timeout in seconds.
+    pub fn exec_timeout_s(&self) -> u64 {
+        self.timeout_s.unwrap_or(EXEC_DEFAULT_TIMEOUT_S)
+    }
 }
 
 /// The node's agent: a name, or a mapping from an earlier node's outcome.
@@ -213,15 +264,17 @@ impl Definition {
             .collect()
     }
 
-    /// Agent names the definition names directly or through a mapping.
+    /// Agent names the definition names directly or through a mapping
+    /// (exec nodes name none).
     pub fn agent_names(&self) -> BTreeSet<&str> {
         let mut out = BTreeSet::new();
         for n in &self.nodes {
             match &n.agent {
-                AgentRef::Name(a) => {
+                Some(AgentRef::Name(a)) => {
                     out.insert(a.as_str());
                 }
-                AgentRef::Mapped(m) => out.extend(m.map.values().map(String::as_str)),
+                Some(AgentRef::Mapped(m)) => out.extend(m.map.values().map(String::as_str)),
+                None => {}
             }
         }
         out
@@ -274,7 +327,10 @@ impl Definition {
                 )));
             }
             if let Some(on) = &e.on {
-                if on != "completed" && on != "failed" && !from.outcomes.contains(on) {
+                if on != "completed"
+                    && on != "failed"
+                    && !from.declared_outcomes().contains(&on.as_str())
+                {
                     return Err(invalid(format!(
                         "edge {} → {} on `{on}`: `{}` declares no such outcome \
                          (use one of its outcomes, `completed`, or `failed`)",
@@ -305,31 +361,63 @@ impl Definition {
 
     fn validate_node(&self, n: &Node) -> anyhow::Result<()> {
         let at = |msg: String| invalid(format!("node `{}`: {msg}", n.id));
-        if n.prompt.trim().is_empty() {
+        let scope = Scope {
+            inputs: &self.inputs,
+            nodes: Some(self),
+            event: false,
+        };
+        match n.kind {
+            NodeKind::Job => self.validate_job_node(n, &scope)?,
+            NodeKind::Exec => validate_exec_node(n, &scope).map_err(at)?,
+        }
+        for c in n.context.iter().flatten() {
+            if self.node(c).is_none() {
+                return Err(at(format!("context: no node `{c}`")));
+            }
+        }
+        if n.max_visits == Some(0) {
+            return Err(at("max_visits must be at least 1".into()));
+        }
+        if let Some(t) = &n.title {
+            check_template(t, &scope).map_err(|e| at(format!("title: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn validate_job_node(&self, n: &Node, scope: &Scope) -> anyhow::Result<()> {
+        let at = |msg: String| invalid(format!("node `{}`: {msg}", n.id));
+        let exec_only = [
+            ("command", !n.command.is_empty()),
+            ("cwd", n.cwd.is_some()),
+            ("env", !n.env.is_empty()),
+            ("timeout_s", n.timeout_s.is_some()),
+            ("exit_outcomes", !n.exit_outcomes.is_empty()),
+        ];
+        if let Some((field, _)) = exec_only.iter().find(|(_, set)| *set) {
+            return Err(at(format!(
+                "`{field}` is for exec nodes (add `kind = \"exec\"`)"
+            )));
+        }
+        let Some(prompt) = n.prompt.as_deref() else {
+            return Err(at("a job node needs a `prompt`".into()));
+        };
+        if prompt.trim().is_empty() {
             return Err(at("prompt must not be empty".into()));
         }
         let mut outs = HashSet::new();
         for o in &n.outcomes {
-            if !ident(o) {
-                return Err(at(format!(
-                    "outcome {o:?}: use letters, digits, '-' and '_'"
-                )));
-            }
-            if o == "completed" || o == "failed" {
-                return Err(at(format!(
-                    "outcome `{o}` is reserved for edges; pick another word"
-                )));
-            }
+            check_outcome(o).map_err(at)?;
             if !outs.insert(o) {
                 return Err(at(format!("duplicate outcome `{o}`")));
             }
         }
         match &n.agent {
-            AgentRef::Name(a) if a.trim().is_empty() => {
+            None => return Err(at("a job node needs an `agent`".into())),
+            Some(AgentRef::Name(a)) if a.trim().is_empty() => {
                 return Err(at("agent must not be empty".into()))
             }
-            AgentRef::Name(_) => {}
-            AgentRef::Mapped(m) => {
+            Some(AgentRef::Name(_)) => {}
+            Some(AgentRef::Mapped(m)) => {
                 let Some(from) = self.node(&m.from).filter(|f| f.id != n.id) else {
                     return Err(at(format!(
                         "agent map: `from = \"{}\"` must name another node",
@@ -339,8 +427,9 @@ impl Definition {
                 if m.map.is_empty() {
                     return Err(at("agent map is empty".into()));
                 }
+                let declared = from.declared_outcomes();
                 for (outcome, agent) in &m.map {
-                    if !from.outcomes.contains(outcome) {
+                    if !declared.contains(&outcome.as_str()) {
                         return Err(at(format!(
                             "agent map key `{outcome}` is not an outcome of `{}`",
                             from.id
@@ -352,26 +441,10 @@ impl Definition {
                 }
             }
         }
-        for c in n.context.iter().flatten() {
-            if self.node(c).is_none() {
-                return Err(at(format!("context: no node `{c}`")));
-            }
-        }
-        if n.max_visits == Some(0) {
-            return Err(at("max_visits must be at least 1".into()));
-        }
         if n.lease_s.is_some_and(|s| s <= 0) || n.max_attempts.is_some_and(|m| m < 1) {
             return Err(at("lease_s must be > 0 and max_attempts >= 1".into()));
         }
-        let scope = Scope {
-            inputs: &self.inputs,
-            nodes: Some(self),
-            event: false,
-        };
-        check_template(&n.prompt, &scope).map_err(|e| at(format!("prompt: {e}")))?;
-        if let Some(t) = &n.title {
-            check_template(t, &scope).map_err(|e| at(format!("title: {e}")))?;
-        }
+        check_template(prompt, scope).map_err(|e| at(format!("prompt: {e}")))?;
         Ok(())
     }
 
@@ -487,6 +560,83 @@ impl Definition {
         }
         Ok(())
     }
+}
+
+/// An outcome word: an ident, and not one of the reserved edge words.
+fn check_outcome(o: &str) -> Result<(), String> {
+    if !ident(o) {
+        return Err(format!("outcome {o:?}: use letters, digits, '-' and '_'"));
+    }
+    if o == "completed" || o == "failed" {
+        return Err(format!(
+            "outcome `{o}` is reserved for edges; pick another word"
+        ));
+    }
+    Ok(())
+}
+
+/// The exec-node rules (decision §2): `command` required, job-only fields
+/// refused, exit codes 0-255 mapped to outcome words, a bounded timeout,
+/// sane env names, and templates checked like prompts.
+fn validate_exec_node(n: &Node, scope: &Scope) -> Result<(), String> {
+    let job_only = [
+        ("agent", n.agent.is_some()),
+        ("prompt", n.prompt.is_some()),
+        ("outcomes", !n.outcomes.is_empty()),
+        ("context", n.context.is_some()),
+        ("pre_run", n.pre_run.is_some()),
+        ("post_run", n.post_run.is_some()),
+        ("lease_s", n.lease_s.is_some()),
+        ("max_attempts", n.max_attempts.is_some()),
+        ("priority", n.priority.is_some()),
+    ];
+    if let Some((field, _)) = job_only.iter().find(|(_, set)| *set) {
+        let hint = if *field == "outcomes" {
+            " (map exit codes with `exit_outcomes`)"
+        } else {
+            ""
+        };
+        return Err(format!("`{field}` is not allowed on an exec node{hint}"));
+    }
+    match n.command.first() {
+        None => return Err("an exec node needs a `command` (an argv list)".into()),
+        Some(argv0) if argv0.trim().is_empty() => {
+            return Err("command: the first element (the program) must not be empty".into())
+        }
+        Some(_) => {}
+    }
+    for (code, outcome) in &n.exit_outcomes {
+        if code.parse::<u8>().is_err() {
+            return Err(format!(
+                "exit_outcomes key `{code}` is not an exit code (0-255)"
+            ));
+        }
+        check_outcome(outcome).map_err(|e| format!("exit_outcomes `{code}`: {e}"))?;
+    }
+    if n.timeout_s
+        .is_some_and(|t| !(1..=EXEC_MAX_TIMEOUT_S).contains(&t))
+    {
+        return Err(format!("timeout_s must be 1..={EXEC_MAX_TIMEOUT_S}"));
+    }
+    for (key, value) in &n.env {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(format!(
+                "env name {key:?}: must be non-empty, without '=' or NUL"
+            ));
+        }
+        check_template(value, scope).map_err(|e| format!("env `{key}`: {e}"))?;
+    }
+    for (i, arg) in n.command.iter().enumerate() {
+        check_template(arg, scope).map_err(|e| format!("command[{i}]: {e}"))?;
+    }
+    if let Some(cwd) = &n.cwd {
+        check_template(cwd, scope).map_err(|e| format!("cwd: {e}"))?;
+        let templated = placeholders(cwd).is_ok_and(|p| !p.is_empty());
+        if !templated && !std::path::Path::new(cwd).is_absolute() {
+            return Err(format!("cwd {cwd:?} must be an absolute path"));
+        }
+    }
+    Ok(())
 }
 
 // ---- templates -------------------------------------------------------------
@@ -710,9 +860,153 @@ to = "aggregate"
     fn unknown_keys_and_node_kinds_are_refused() {
         assert!(err(&with("colour = \"red\"")).contains("unknown field"));
         assert!(err(&with(
-            "[[nodes]]\nid = \"b\"\nkind = \"exec\"\nagent = \"x\"\nprompt = \"p\""
+            "[[nodes]]\nid = \"b\"\nkind = \"gate\"\nagent = \"x\"\nprompt = \"p\""
         ))
-        .contains("exec"));
+        .contains("gate"));
+    }
+
+    /// An exec node `e` after `a`, with `fields` added.
+    fn exec(fields: &str) -> String {
+        with(&format!(
+            "[[nodes]]\nid = \"e\"\nkind = \"exec\"\ncommand = [\"sh\", \"-c\", \"true\"]\n{fields}\n\
+             [[edges]]\nfrom = \"a\"\nto = \"e\"\n"
+        ))
+    }
+
+    #[test]
+    fn an_exec_node_needs_only_a_command_and_names_no_agent() {
+        let def = parse(&exec("")).unwrap();
+        let e = def.node("e").unwrap();
+        assert_eq!(e.kind, NodeKind::Exec);
+        assert_eq!(e.exec_timeout_s(), EXEC_DEFAULT_TIMEOUT_S);
+        assert_eq!(def.agent_names().into_iter().collect::<Vec<_>>(), ["x"]);
+        let only = "name = \"w\"\n[[nodes]]\nid = \"e\"\nkind = \"exec\"\ncommand = [\"true\"]\n";
+        assert!(parse(only).unwrap().agent_names().is_empty());
+        let missing = "name = \"w\"\n[[nodes]]\nid = \"e\"\nkind = \"exec\"\n";
+        assert!(err(missing).contains("node `e`: an exec node needs a `command`"));
+        let blank = "name = \"w\"\n[[nodes]]\nid = \"e\"\nkind = \"exec\"\ncommand = [\" \"]\n";
+        assert!(err(blank).contains("node `e`: command: the first element"));
+    }
+
+    #[test]
+    fn exec_nodes_refuse_job_fields_and_job_nodes_refuse_exec_fields() {
+        for field in [
+            "agent = \"x\"",
+            "prompt = \"p\"",
+            "outcomes = [\"ok\"]",
+            "context = [\"a\"]",
+            "pre_run = \"/clear\"",
+            "post_run = \"bye\"",
+            "lease_s = 60",
+            "max_attempts = 2",
+            "priority = 1",
+        ] {
+            let name = field.split(' ').next().unwrap();
+            assert!(
+                err(&exec(field)).contains(&format!(
+                    "node `e`: `{name}` is not allowed on an exec node"
+                )),
+                "{field}"
+            );
+        }
+        parse(&exec("title = \"t {{ run.id }}\"\nmax_visits = 2")).unwrap();
+        for field in [
+            "command = [\"true\"]",
+            "cwd = \"/tmp\"",
+            "env = { A = \"1\" }",
+            "timeout_s = 5",
+            "exit_outcomes = { 0 = \"ok\" }",
+        ] {
+            let name = field.split(' ').next().unwrap();
+            assert!(
+                err(&with(field)).contains(&format!("node `a`: `{name}` is for exec nodes")),
+                "{field}"
+            );
+        }
+        let no_agent = "name = \"w\"\n[[nodes]]\nid = \"a\"\nprompt = \"p\"\n";
+        assert!(err(no_agent).contains("node `a`: a job node needs an `agent`"));
+        let no_prompt = "name = \"w\"\n[[nodes]]\nid = \"a\"\nagent = \"x\"\n";
+        assert!(err(no_prompt).contains("node `a`: a job node needs a `prompt`"));
+    }
+
+    #[test]
+    fn exit_outcomes_timeout_env_and_cwd_are_checked() {
+        for (fields, want) in [
+            (
+                "exit_outcomes = { 256 = \"ok\" }",
+                "key `256` is not an exit code",
+            ),
+            (
+                "exit_outcomes = { -1 = \"ok\" }",
+                "key `-1` is not an exit code",
+            ),
+            ("exit_outcomes = { 0 = \"failed\" }", "reserved"),
+            ("exit_outcomes = { 0 = \"no way\" }", "use letters"),
+            ("timeout_s = 0", "timeout_s must be 1..=86400"),
+            ("timeout_s = 86401", "timeout_s must be 1..=86400"),
+            ("env = { \"A=B\" = \"1\" }", "env name"),
+            (
+                "env = { A = \"{{ input.nope }}\" }",
+                "env `A`: unknown name `input.nope`",
+            ),
+            ("cwd = \"relative/dir\"", "must be an absolute path"),
+            ("cwd = \"/x/{{ nodes.zz.summary }}\"", "cwd: unknown name"),
+        ] {
+            assert!(
+                err(&exec(fields)).contains(want),
+                "{fields}: {}",
+                err(&exec(fields))
+            );
+        }
+        let bad_arg = exec("").replace("\"true\"", "\"{{ input.x }}\"");
+        assert!(err(&bad_arg).contains("command[2]: unknown name `input.x`"));
+        parse(&exec(
+            "cwd = \"{{ nodes.a.summary }}\"\ntimeout_s = 86400\nenv = { RUN = \"{{ run.id }}\" }\n\
+             exit_outcomes = { 0 = \"ok\", 3 = \"none\", 255 = \"none\" }",
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn edges_and_agent_maps_use_an_exec_nodes_exit_outcomes() {
+        let src = "name = \"w\"\n\
+            [[nodes]]\nid = \"probe\"\nkind = \"exec\"\ncommand = [\"true\"]\n\
+            exit_outcomes = { 0 = \"ok\", 3 = \"none\", 4 = \"none\" }\n\
+            [[nodes]]\nid = \"act\"\nagent = { from = \"probe\", map = { ok = \"x\", none = \"y\" } }\nprompt = \"p\"\n\
+            [[edges]]\nfrom = \"probe\"\nto = \"act\"\non = \"none\"\n";
+        let def = parse(src).unwrap();
+        assert_eq!(
+            def.node("probe").unwrap().declared_outcomes(),
+            ["none", "ok"]
+        );
+        assert!(err(&src.replace("on = \"none\"", "on = \"maybe\""))
+            .contains("declares no such outcome"));
+        assert!(err(&src.replace("none = \"y\"", "nah = \"y\""))
+            .contains("agent map key `nah` is not an outcome of `probe`"));
+    }
+
+    #[test]
+    fn exec_nodes_round_trip_and_old_job_json_still_loads() {
+        let def = parse(&exec(
+            "cwd = \"/tmp\"\nenv = { A = \"1\" }\ntimeout_s = 9\nexit_outcomes = { 0 = \"ok\" }",
+        ))
+        .unwrap();
+        let json = serde_json::to_value(&def).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Definition>(json.clone()).unwrap(),
+            def
+        );
+        let job = &json["nodes"][0];
+        assert!(
+            job.get("command").is_none() && job.get("env").is_none(),
+            "{job}"
+        );
+        let stored = serde_json::json!({
+            "name": "w",
+            "nodes": [{"id": "a", "kind": "job", "agent": "x", "prompt": "p", "join": "any"}],
+        });
+        let old: Definition = serde_json::from_value(stored).unwrap();
+        assert_eq!(old.nodes[0].prompt.as_deref(), Some("p"));
     }
 
     #[test]

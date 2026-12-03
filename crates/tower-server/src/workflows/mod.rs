@@ -18,6 +18,7 @@
 
 mod claims;
 pub mod def;
+mod exec;
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -38,7 +39,7 @@ use tower_core::{
 use crate::http::error_response;
 use crate::state::AppState;
 use crate::storage::{enum_str, parse_enum};
-use def::{AgentRef, Definition, Join, Node, Trigger};
+use def::{AgentRef, Definition, Join, Node, NodeKind, Trigger};
 
 /// Name of the engine's row in `event_consumers`.
 pub const CONSUMER: &str = "workflows";
@@ -609,7 +610,16 @@ pub async fn show_run(state: &AppState, id: &RunId) -> anyhow::Result<Value> {
     } else {
         Vec::new()
     };
-    Ok(json!({ "run": run, "steps": steps, "waiting_for": waiting_for }))
+    // exec nodes have no agent: surfaces show `exec <argv0>` for their steps.
+    // A removed workflow keeps its finished runs but not its versions.
+    let def = definition(state, &run.workflow_id, run.version).await.ok();
+    let exec: Map<String, Value> = def
+        .iter()
+        .flat_map(|d| &d.nodes)
+        .filter(|n| n.kind == NodeKind::Exec)
+        .map(|n| (n.id.clone(), json!(n.command.first())))
+        .collect();
+    Ok(json!({ "run": run, "steps": steps, "waiting_for": waiting_for, "exec": exec }))
 }
 
 pub async fn get_run(state: &AppState, id: &RunId) -> anyhow::Result<Option<WorkflowRun>> {
@@ -1081,10 +1091,14 @@ pub async fn reconcile(state: &AppState, now: i64) -> anyhow::Result<usize> {
                             advanced += 1;
                         }
                         Some(_) => {}
+                        // a live exec has no job until its command ends
+                        None if exec::is_live(state, &step.id) => {}
                         None => {
-                            engine
-                                .fail(&step, "the step's job is missing".into())
-                                .await?;
+                            let why = match engine.def.node(&step.node_id).map(|n| n.kind) {
+                                Some(NodeKind::Exec) => "exec interrupted: the server restarted",
+                                _ => "the step's job is missing",
+                            };
+                            engine.fail(&step, why.into()).await?;
                             advanced += 1;
                         }
                     }
@@ -1372,8 +1386,12 @@ impl<'a> Engine<'a> {
     }
 
     /// A `ready` step: resolve the agent, compose the job, insert it (a
-    /// duplicate id inserts nothing), and mark the step running.
+    /// duplicate id inserts nothing), and mark the step running. An exec
+    /// step starts its command instead.
     async fn start(&mut self, node: &Node, step: WorkflowStep) -> anyhow::Result<()> {
+        if node.kind == NodeKind::Exec {
+            return self.start_exec(node, step).await;
+        }
         let agent = match self.agent_for(node).await? {
             Ok(a) => a,
             Err(msg) => return self.fail(&step, msg).await,
@@ -1382,7 +1400,7 @@ impl<'a> Engine<'a> {
             return self.fail(&step, "step has no job id".into()).await;
         };
         let ctx = self.render_context().await?;
-        let prompt = def::render(&node.prompt, &ctx);
+        let prompt = def::render(node.prompt.as_deref().unwrap_or_default(), &ctx);
         let title = match &node.title {
             Some(t) => def::render(t, &ctx),
             None => format!("{}: {}", self.run.workflow_name, node.id),
@@ -1426,11 +1444,76 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// A `ready` exec step: render its command, mark it running, and start
+    /// the runner outside the lock (decision §2). The runner writes the
+    /// record job; the consumer closes the step from its event.
+    async fn start_exec(&mut self, node: &Node, step: WorkflowStep) -> anyhow::Result<()> {
+        let Some(task_id) = step.task_id.clone() else {
+            return self.fail(&step, "step has no job id".into()).await;
+        };
+        let ctx = self.render_context().await?;
+        let argv: Vec<String> = node.command.iter().map(|a| def::render(a, &ctx)).collect();
+        if argv.first().is_none_or(|a| a.trim().is_empty()) {
+            return self
+                .fail(&step, "command: the program renders empty".into())
+                .await;
+        }
+        let cwd = node.cwd.as_deref().map(|c| def::render(c, &ctx));
+        if let Some(c) = cwd
+            .as_deref()
+            .filter(|c| !std::path::Path::new(c).is_absolute())
+        {
+            return self
+                .fail(&step, format!("cwd {c:?} is not an absolute path"))
+                .await;
+        }
+        let env = node
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), def::render(v, &ctx)))
+            .collect();
+        let title = match &node.title {
+            Some(t) => def::render(t, &ctx),
+            None => format!("{}: {}", self.run.workflow_name, node.id),
+        };
+        let res = sqlx::query(
+            "UPDATE workflow_steps SET state = 'running', started_at = ?1
+             WHERE id = ?2 AND state = 'ready'",
+        )
+        .bind(self.now)
+        .bind(step.id.0.as_str())
+        .execute(&self.state.pool)
+        .await?;
+        if res.rows_affected() != 1 {
+            return Ok(());
+        }
+        let step = self.step(&step.id).await?;
+        self.step_event(EventKind::StepStarted, &step, json!({ "exec": argv[0] }))
+            .await?;
+        exec::spawn(
+            self.state,
+            exec::ExecSpec {
+                step: step.id.clone(),
+                run: self.run.id.clone(),
+                task: task_id,
+                title,
+                argv,
+                cwd,
+                env,
+                timeout_s: node.exec_timeout_s(),
+                exit_outcomes: node.exit_outcomes.clone(),
+                started_at: self.now,
+            },
+        );
+        Ok(())
+    }
+
     /// The node's agent, or why there is none.
     async fn agent_for(&self, node: &Node) -> anyhow::Result<Result<tower_core::Agent, String>> {
         let name = match &node.agent {
-            AgentRef::Name(n) => n.clone(),
-            AgentRef::Mapped(m) => {
+            None => return Ok(Err(format!("node `{}` names no agent", node.id))),
+            Some(AgentRef::Name(n)) => n.clone(),
+            Some(AgentRef::Mapped(m)) => {
                 let outcome = self
                     .latest_completed(&m.from)
                     .await?
@@ -1773,6 +1856,8 @@ impl<'a> Engine<'a> {
                 self.step_event(EventKind::StepCanceled, &s, json!({}))
                     .await?;
                 if s.state == StepState::Running {
+                    // an exec step's command is killed and writes nothing
+                    exec::kill(self.state, &s.id);
                     if let Some(t) = &s.task_id {
                         if let Err(e) = crate::tasks::cancel(self.state, t, self.now).await {
                             if e.downcast_ref::<TowerError>().is_none() {

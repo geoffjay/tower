@@ -1431,3 +1431,340 @@ async fn runs_that_share_an_agent_wait_their_turn_oldest_first() {
     assert_eq!(canceled.state, RunState::Canceled);
     assert!(steps(&ctx, &third).await.is_empty());
 }
+
+// ---- exec nodes ------------------------------------------------------------
+
+/// An exec probe whose exit code comes from `input.code`: `ok` goes to
+/// `act`, `none` to `idle`, a failure to `fix`. stdout is a JSON object
+/// with a `summary` (echoing the argv template), `data` (echoing the env
+/// template), and an `outcome` the exit code overrides.
+const PROBE: &str = r#"
+name = "probe"
+
+[inputs]
+code = { default = "0" }
+word = { default = "w" }
+
+[[nodes]]
+id = "probe"
+kind = "exec"
+command = ["sh", "-c", "printf '{\"summary\": \"saw %s\", \"outcome\": \"none\", \"data\": {\"run\": \"%s\"}}' \"$1\" \"$RUN\"; echo oops >&2; exit $CODE", "sh", "{{ input.word }}"]
+env = { CODE = "{{ input.code }}", RUN = "{{ run.id }}" }
+exit_outcomes = { 0 = "ok", 3 = "none" }
+
+[[nodes]]
+id = "act"
+agent = "worker"
+prompt = "Act: {{ nodes.probe.summary }}."
+
+[[nodes]]
+id = "idle"
+agent = "worker"
+prompt = "Nothing to do."
+
+[[nodes]]
+id = "fix"
+agent = "worker"
+prompt = "Fix it."
+
+[[edges]]
+from = "probe"
+to = "act"
+on = "ok"
+
+[[edges]]
+from = "probe"
+to = "idle"
+on = "none"
+
+[[edges]]
+from = "probe"
+to = "fix"
+on = "failed"
+"#;
+
+/// A one-node exec workflow running `command` (a TOML array) with `extra`
+/// node fields.
+fn exec_only(name: &str, command: &str, extra: &str) -> String {
+    format!("name = \"{name}\"\n[[nodes]]\nid = \"run\"\nkind = \"exec\"\ncommand = {command}\n{extra}\n")
+}
+
+fn is_live(ctx: &common::Ctx, step: &WorkflowStep) -> bool {
+    ctx.state.execs.lock().unwrap().contains_key(&step.id)
+}
+
+/// Wait (real time, at most 10 s) until the newest step of `node` has
+/// left the live-exec registry, then let the engine follow the log.
+async fn settle_exec(ctx: &common::Ctx, run: &WorkflowRun, node: &str) -> WorkflowStep {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let step = latest(ctx, run, node).await;
+    while is_live(ctx, &step) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "exec `{node}` still running"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    workflows::drain(&ctx.state, T0).await.unwrap();
+    latest(ctx, run, node).await
+}
+
+async fn latest(ctx: &common::Ctx, run: &WorkflowRun, node: &str) -> WorkflowStep {
+    steps(ctx, run)
+        .await
+        .into_iter()
+        .filter(|s| s.node_id == node)
+        .max_by_key(|s| s.visit)
+        .unwrap_or_else(|| panic!("no step for `{node}`"))
+}
+
+async fn artifacts_of(ctx: &common::Ctx, step: &WorkflowStep) -> Value {
+    let task = step.task_id.as_ref().unwrap();
+    let (_, shown) = ctx.req("GET", &format!("/v1/tasks/{task}"), None).await;
+    shown["artifacts"].clone()
+}
+
+#[tokio::test]
+async fn an_exec_step_exiting_0_follows_its_outcome_and_hands_on_stdout() {
+    let ctx = boot_with(&["worker"]).await;
+    apply(&ctx, PROBE).await;
+    let run = start(&ctx, "probe", json!({ "word": "two files" })).await;
+    let probe = latest(&ctx, &run, "probe").await;
+    assert_eq!(probe.state, StepState::Running);
+    assert!(probe.agent_id.is_none());
+    let probe = settle_exec(&ctx, &run, "probe").await;
+
+    assert_eq!(probe.state, StepState::Completed, "{:?}", probe.error);
+    assert_eq!(probe.outcome.as_deref(), Some("ok"), "the exit code wins");
+    let result = probe.result.clone().unwrap();
+    assert_eq!(result["summary"], "saw two files");
+    assert_eq!(result["data"]["run"], run.id.0.as_str());
+    let record = job(&ctx, &probe).await;
+    assert_eq!(record.state, TaskState::Completed);
+    assert!(record.owner_id.is_none());
+    let artifacts = artifacts_of(&ctx, &probe).await;
+    assert_eq!(artifacts[0]["name"], "stdout");
+    let id = artifacts[0]["id"].as_str().unwrap();
+    let (_, got) = ctx.req("GET", &format!("/v1/artifacts/{id}"), None).await;
+    assert!(got["content"].as_str().unwrap().contains("saw two files"));
+
+    let act = open_step(&ctx, &run, "act").await;
+    let d = job(&ctx, &act).await.description.unwrap();
+    assert!(d.contains("Act: saw two files."), "{d}");
+    assert!(d.contains(&format!("artifact {id} `stdout`")), "{d}");
+    assert!(steps(&ctx, &run).await.iter().all(|s| s.node_id != "idle"));
+}
+
+#[tokio::test]
+async fn a_mapped_exit_code_follows_its_edge_and_an_unmapped_one_fails() {
+    let ctx = boot_with(&["worker"]).await;
+    apply(&ctx, PROBE).await;
+    let run = start(&ctx, "probe", json!({ "code": "3" })).await;
+    let probe = settle_exec(&ctx, &run, "probe").await;
+    assert_eq!(probe.outcome.as_deref(), Some("none"));
+    open_step(&ctx, &run, "idle").await;
+    assert!(steps(&ctx, &run).await.iter().all(|s| s.node_id != "act"));
+    workflows::cancel_run(&ctx.state, &run.id, T0)
+        .await
+        .unwrap();
+
+    let run = start(&ctx, "probe", json!({ "code": "2" })).await;
+    let probe = settle_exec(&ctx, &run, "probe").await;
+    assert_eq!(probe.state, StepState::Failed);
+    let error = probe.error.clone().unwrap();
+    assert!(error.contains("exit 2: oops"), "{error}");
+    open_step(&ctx, &run, "fix").await;
+    assert_eq!(job(&ctx, &probe).await.state, TaskState::Failed);
+    assert_eq!(artifacts_of(&ctx, &probe).await[0]["name"], "stdout");
+
+    // no `failed` edge: the run fails
+    apply(&ctx, &exec_only("bare", r#"["sh", "-c", "exit 2"]"#, "")).await;
+    let run = start(&ctx, "bare", json!({})).await;
+    settle_exec(&ctx, &run, "run").await;
+    let run = reload(&ctx, &run).await;
+    assert_eq!(run.state, RunState::Failed);
+    assert!(run.error.unwrap().contains("exit 2"));
+}
+
+#[tokio::test]
+async fn an_exec_step_past_its_timeout_is_killed_and_fails() {
+    let ctx = boot_with(&["worker"]).await;
+    let src = format!(
+        "{}[[nodes]]\nid = \"fix\"\nagent = \"worker\"\nprompt = \"Fix.\"\n\
+         [[edges]]\nfrom = \"run\"\nto = \"fix\"\non = \"failed\"\n",
+        exec_only("slow", r#"["sleep", "30"]"#, "timeout_s = 1")
+    );
+    apply(&ctx, &src).await;
+    let began = std::time::Instant::now();
+    let run = start(&ctx, "slow", json!({})).await;
+    let step = settle_exec(&ctx, &run, "run").await;
+    assert!(began.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(step.state, StepState::Failed);
+    assert!(
+        step.error
+            .as_deref()
+            .unwrap()
+            .contains("timed out after 1 s"),
+        "{:?}",
+        step.error
+    );
+    open_step(&ctx, &run, "fix").await;
+}
+
+#[tokio::test]
+async fn plain_stdout_is_cut_into_the_summary_and_kept_whole_in_the_artifact() {
+    let ctx = common::boot().await;
+    let cmd =
+        r#"["sh", "-c", "i=0; while [ $i -lt 300 ]; do printf abcdefghij; i=$((i+1)); done"]"#;
+    apply(&ctx, &exec_only("long", cmd, "")).await;
+    let run = start(&ctx, "long", json!({})).await;
+    let step = settle_exec(&ctx, &run, "run").await;
+    let summary = step.result.clone().unwrap()["summary"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(summary.len(), 2_000);
+    assert_eq!(artifacts_of(&ctx, &step).await[0]["size"], 3_000);
+    assert_eq!(reload(&ctx, &run).await.state, RunState::Completed);
+}
+
+#[tokio::test]
+async fn reconcile_leaves_a_live_exec_and_fails_one_a_restart_orphaned() {
+    let ctx = common::boot().await;
+    apply(&ctx, &exec_only("orphan", r#"["sleep", "30"]"#, "")).await;
+    let run = start(&ctx, "orphan", json!({})).await;
+    let step = latest(&ctx, &run, "run").await;
+    workflows::reconcile(&ctx.state, T0).await.unwrap();
+    assert_eq!(latest(&ctx, &run, "run").await.state, StepState::Running);
+
+    // the process is lost, as on a restart
+    let handle = ctx.state.execs.lock().unwrap().remove(&step.id).unwrap();
+    handle.abort();
+    workflows::reconcile(&ctx.state, T0).await.unwrap();
+    let step = latest(&ctx, &run, "run").await;
+    assert_eq!(step.state, StepState::Failed);
+    assert_eq!(
+        step.error.as_deref(),
+        Some("exec interrupted: the server restarted")
+    );
+    assert_eq!(reload(&ctx, &run).await.state, RunState::Failed);
+}
+
+#[tokio::test]
+async fn cancel_run_kills_a_running_exec_and_it_writes_nothing() {
+    let ctx = common::boot().await;
+    apply(&ctx, &exec_only("cancel", r#"["sleep", "30"]"#, "")).await;
+    let run = start(&ctx, "cancel", json!({})).await;
+    let step = latest(&ctx, &run, "run").await;
+    assert!(is_live(&ctx, &step));
+    workflows::cancel_run(&ctx.state, &run.id, T0)
+        .await
+        .unwrap();
+    assert!(ctx.state.execs.lock().unwrap().is_empty());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    workflows::drain(&ctx.state, T0).await.unwrap();
+    assert_eq!(latest(&ctx, &run, "run").await.state, StepState::Canceled);
+    let record = tasks::get_task(&ctx.state, step.task_id.as_ref().unwrap())
+        .await
+        .unwrap();
+    assert!(record.is_none(), "a killed exec writes no record job");
+}
+
+#[tokio::test]
+async fn an_exec_only_workflow_needs_no_agents_and_a_schedule_can_start_it() {
+    let ctx = common::boot().await;
+    let src = format!(
+        "{}[[triggers]]\nkind = \"schedule\"\ncron = \"*/5 * * * *\"\ntimezone = \"UTC\"\n",
+        exec_only("solo", r#"["true"]"#, "")
+    );
+    let applied = apply(&ctx, &src).await;
+    assert!(applied.workflow.name == "solo");
+
+    let run = start(&ctx, "solo", json!({})).await;
+    assert_eq!(
+        run.state,
+        RunState::Running,
+        "claims nothing, waits for nothing"
+    );
+    let step = settle_exec(&ctx, &run, "run").await;
+    assert_eq!(step.state, StepState::Completed);
+    assert_eq!(step.outcome, None, "exit 0 unmapped: completed, no outcome");
+    assert_eq!(reload(&ctx, &run).await.state, RunState::Completed);
+
+    let first = schedules::list(&ctx.state).await.unwrap()[0]
+        .next_run_at
+        .unwrap();
+    assert_eq!(schedules::fire_due(&ctx.state, first).await.unwrap(), 1);
+    let runs = workflows::list_runs(&ctx.state, &Default::default())
+        .await
+        .unwrap();
+    let scheduled = runs
+        .iter()
+        .find(|r| r.trigger["kind"] == "schedule")
+        .expect("a scheduled run")
+        .clone();
+    settle_exec(&ctx, &scheduled, "run").await;
+    assert_eq!(reload(&ctx, &scheduled).await.state, RunState::Completed);
+}
+
+/// Whether a process whose command line contains `pattern` is running.
+fn process_running(pattern: &str) -> bool {
+    std::process::Command::new("pgrep")
+        .args(["-f", pattern])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Wait (at most 3 s) until `process_running(pattern)` is `want`.
+async fn wait_process(pattern: &str, want: bool) -> bool {
+    for _ in 0..150 {
+        if process_running(pattern) == want {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn cancel_and_timeout_kill_the_commands_whole_process_group() {
+    let ctx = common::boot().await;
+    // a shell whose child does the work: killing only `sh` would leave it
+    let cancel = r#"["sh", "-c", "sleep 31.71; true"]"#;
+    apply(&ctx, &exec_only("group-cancel", cancel, "")).await;
+    let run = start(&ctx, "group-cancel", json!({})).await;
+    assert!(wait_process("sleep 31.71", true).await, "the child started");
+    workflows::cancel_run(&ctx.state, &run.id, T0)
+        .await
+        .unwrap();
+    assert!(
+        wait_process("sleep 31.71", false).await,
+        "cancel left the shell's child running"
+    );
+
+    let slow = r#"["sh", "-c", "sleep 31.72; true"]"#;
+    apply(&ctx, &exec_only("group-timeout", slow, "timeout_s = 1")).await;
+    let run = start(&ctx, "group-timeout", json!({})).await;
+    assert!(wait_process("sleep 31.72", true).await, "the child started");
+    let step = settle_exec(&ctx, &run, "run").await;
+    assert!(step.error.unwrap().contains("timed out after 1 s"));
+    assert!(
+        wait_process("sleep 31.72", false).await,
+        "the timeout left the shell's child running"
+    );
+}
+
+#[tokio::test]
+async fn a_finished_run_of_a_removed_workflow_still_shows() {
+    let ctx = common::boot().await;
+    apply(&ctx, &exec_only("gone", r#"["true"]"#, "")).await;
+    let run = start(&ctx, "gone", json!({})).await;
+    settle_exec(&ctx, &run, "run").await;
+    assert_eq!(reload(&ctx, &run).await.state, RunState::Completed);
+    workflows::remove(&ctx.state, "gone", T0).await.unwrap();
+    let shown = workflows::show_run(&ctx.state, &run.id).await.unwrap();
+    assert_eq!(shown["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["exec"], json!({}));
+}

@@ -154,7 +154,22 @@ The **engine** writes every run/step change under one async mutex
 - **reconcile** (boot and every sweeper tick): admits waiting runs that
   can claim, finishes running steps whose job is terminal, creates
   missing jobs for `ready` steps, ends quiet runs. A lost event or a crash
-  mid-transition ends in the same state as the event path.
+  mid-transition ends in the same state as the event path. A running exec
+  step with no job row is left alone while it is in the live-exec
+  registry; otherwise it fails with `exec interrupted: the server
+  restarted`.
+- **exec** (`workflows::exec`): `start` on an exec node renders `command`,
+  `cwd`, and `env` values, marks the step `running`, and spawns a runner
+  task outside `workflow_lock`, keyed by step id in `AppState::execs`
+  (the live-exec registry, an abort handle per step). The runner runs the
+  argv (no shell, stdin null, its own process group, `kill_on_drop`) under
+  `timeout_s`, reads stdout (to 1 MiB) and the stderr tail concurrently,
+  then writes the record job, the `stdout` artifact, and the
+  `task.completed`/`task.failed` event, and only then leaves the registry.
+  The consumer closes the step from that event. A drop guard in the
+  runner kills the whole process group (`killpg`, SIGKILL) on timeout and
+  when the runner is aborted: `end` aborts the runner of every open exec
+  step, and an aborted runner writes nothing.
 - **contract check**: `tasks::report` asks the module whether a
   `completed` report satisfies the step's result contract before it
   writes anything.

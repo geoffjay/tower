@@ -33,7 +33,6 @@ import {
 	towerOn,
 } from "./tower.js";
 import {
-	agentText,
 	draftError,
 	draftToml,
 	graphRows,
@@ -41,6 +40,7 @@ import {
 	isOpen,
 	latestStep,
 	missingInputs,
+	nodeText,
 	routeKeys,
 	runGist,
 	stamp,
@@ -1217,7 +1217,7 @@ export default class TowerWorkflows extends View {
 						list.length > 1 ? `visit ${latest.visit}` : null,
 						latest.agent_id
 							? (this.agentMap[latest.agent_id] ?? latest.agent_id)
-							: agentText(node?.agent),
+							: nodeText(node),
 						latest.state,
 						latest.outcome ? `→ ${latest.outcome}` : null,
 						latest.ended_at
@@ -1228,9 +1228,9 @@ export default class TowerWorkflows extends View {
 					]
 						.filter(Boolean)
 						.join(" · ")
-				: `not reached · ${agentText(node?.agent)}`;
+				: `not reached · ${nodeText(node)}`;
 		} else {
-			note = agentText(node?.agent);
+			note = nodeText(node);
 		}
 		const outcomes = !steps && node?.outcomes?.length ? node.outcomes : null;
 		return h_flex()

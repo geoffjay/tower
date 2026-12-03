@@ -189,7 +189,7 @@ async fn follow(c: &Client, id: &str, json_out: bool) -> anyhow::Result<()> {
                 let sid = s["id"].as_str().unwrap_or_default().to_string();
                 let state = s["state"].as_str().unwrap_or("?").to_string();
                 if seen.get(&sid) != Some(&state) {
-                    println!("  {}", step_line(s, &names));
+                    println!("  {}", step_line(s, &names, &v["exec"]));
                     seen.insert(sid, state);
                 }
             }
@@ -264,8 +264,9 @@ fn first_line(s: &str) -> String {
     }
 }
 
-/// `triage #1  completed  triager  → design`.
-fn step_line(s: &Value, names: &HashMap<String, String>) -> String {
+/// `triage #1  completed  triager  → design`; an exec step shows
+/// `exec <argv0>` (from the run's `exec` map: node id → argv0).
+fn step_line(s: &Value, names: &HashMap<String, String>, exec: &Value) -> String {
     let mut line = format!(
         "{} #{}  {}",
         s["node_id"].as_str().unwrap_or("?"),
@@ -274,6 +275,8 @@ fn step_line(s: &Value, names: &HashMap<String, String>) -> String {
     );
     if s["agent_id"].is_string() {
         line.push_str(&format!("  {}", name(names, &s["agent_id"])));
+    } else if let Some(argv0) = s["node_id"].as_str().and_then(|n| exec[n].as_str()) {
+        line.push_str(&format!("  exec {argv0}"));
     }
     if let Some(o) = s["outcome"].as_str() {
         line.push_str(&format!("  → {o}"));
@@ -381,11 +384,19 @@ fn print_show(v: &Value) {
     }
     println!("  nodes");
     for n in d["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        let mut line = format!(
-            "    {:<16} → {}",
-            n["id"].as_str().unwrap_or("?"),
+        let who = if n["kind"] == "exec" {
+            format!("exec {}", n["command"][0].as_str().unwrap_or("?"))
+        } else {
             agent_cell(&n["agent"])
-        );
+        };
+        let mut line = format!("    {:<16} → {who}", n["id"].as_str().unwrap_or("?"));
+        if let Some(m) = n["exit_outcomes"].as_object() {
+            let m: Vec<String> = m
+                .iter()
+                .map(|(code, o)| format!("{code}→{}", o.as_str().unwrap_or("?")))
+                .collect();
+            line.push_str(&format!("  exit: {}", m.join(", ")));
+        }
         if let Some(o) = n["outcomes"].as_array() {
             let o: Vec<&str> = o.iter().filter_map(Value::as_str).collect();
             line.push_str(&format!("  outcomes: {}", o.join(", ")));
@@ -558,7 +569,7 @@ fn print_run(v: &Value, names: &HashMap<String, String>) {
             .filter(|_| s["state"] != "pending")
             .map(|t| format!("  job {t}"))
             .unwrap_or_default();
-        println!("    {}{job}", step_line(s, names));
+        println!("    {}{job}", step_line(s, names, &v["exec"]));
         if let Some(sum) = s["result"]["summary"].as_str() {
             for line in sum.lines() {
                 println!("        {line}");

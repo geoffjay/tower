@@ -4135,6 +4135,7 @@ dependencies = [
  "hyper-util",
  "iana-time-zone",
  "inquire",
+ "nix",
  "parking_lot",
  "ratatui",
  "serde",

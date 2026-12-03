@@ -81,8 +81,33 @@ pub async fn put(
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty());
+    insert(state, task, name, media_type, &req.content, agent.id, now).await
+}
+
+/// The `stdout` artifact of an exec step's record job (decision: workflows
+/// §2): written by the server, so no owner check; the caller caps the size.
+pub async fn insert_exec_stdout(
+    state: &AppState,
+    task: &TaskId,
+    content: &str,
+    now: i64,
+) -> anyhow::Result<Artifact> {
+    let by = AgentId::from("exec".to_string());
+    insert(state, task, "stdout", Some("text/plain"), content, by, now).await
+}
+
+/// Insert the row and append `artifact.created`.
+async fn insert(
+    state: &AppState,
+    task: &TaskId,
+    name: &str,
+    media_type: Option<&str>,
+    content: &str,
+    by: AgentId,
+    now: i64,
+) -> anyhow::Result<Artifact> {
     let id = ArtifactId::new();
-    let size = req.content.len() as i64;
+    let size = content.len() as i64;
     sqlx::query(
         "INSERT INTO artifacts (id, task_id, name, media_type, content, size, created_by, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -91,9 +116,9 @@ pub async fn put(
     .bind(task.0.as_str())
     .bind(name)
     .bind(media_type)
-    .bind(&req.content)
+    .bind(content)
     .bind(size)
-    .bind(agent.id.0.as_str())
+    .bind(by.0.as_str())
     .bind(now)
     .execute(&state.pool)
     .await?;
@@ -105,7 +130,7 @@ pub async fn put(
             Some(task.0.as_str()),
             serde_json::json!({
                 "task_id": task, "artifact_id": id, "name": name,
-                "media_type": media_type, "size": size, "by": agent.id,
+                "media_type": media_type, "size": size, "by": by,
             }),
         )
         .await?;
@@ -115,7 +140,7 @@ pub async fn put(
         name: name.to_string(),
         media_type: media_type.map(str::to_string),
         size,
-        created_by: Some(agent.id),
+        created_by: Some(by),
         created_at: now,
     })
 }

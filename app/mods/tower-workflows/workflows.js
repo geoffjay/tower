@@ -39,6 +39,12 @@ export function agentText(agent) {
 	return "?";
 }
 
+/** Who runs a node: `exec <argv0>` for an exec node, else its agent. */
+export function nodeText(node) {
+	if (node?.kind === "exec") return `exec ${node.command?.[0] ?? "?"}`;
+	return agentText(node?.agent);
+}
+
 /** One trigger as words: `schedule 0 8 * * MON-FRI`, `daily 09:00`,
  * `event agent.state`, `manual`. */
 export function triggerText(t) {
