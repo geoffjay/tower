@@ -351,6 +351,84 @@ pub async fn create_workflow_job(
     Ok(true)
 }
 
+/// The closed job that records an exec step's result (decision: workflows
+/// §2): artifacts need a task row, and the consumer closes the step from
+/// the job's terminal event like any job step.
+pub struct RecordJob<'a> {
+    /// Chosen by the step before the command ran.
+    pub id: &'a TaskId,
+    pub run: &'a tower_core::RunId,
+    pub title: String,
+    /// The rendered argv on one line (env names only, never values).
+    pub description: String,
+    /// `Completed` or `Failed`.
+    pub state: TaskState,
+    pub result: serde_json::Value,
+    /// When the command started (the row's `created_at`).
+    pub started_at: i64,
+}
+
+/// Insert the record job already closed, with no owner and no target (so
+/// it is never dispatched), then its `stdout` artifact when given, then
+/// `task.created` and `task.completed`/`task.failed` with the payload keys
+/// `report` uses. A duplicate id writes nothing. Returns true when this
+/// call inserted it.
+pub async fn record_exec_job(
+    state: &AppState,
+    job: RecordJob<'_>,
+    stdout: Option<&str>,
+    now: i64,
+) -> anyhow::Result<bool> {
+    let result_json = serde_json::to_string(&job.result)?;
+    let res = sqlx::query(
+        "INSERT INTO tasks (id, title, description, state, priority, tags, result, origin,
+                            context_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 0, '[]', ?5, 'workflow', ?6, ?7, ?8)
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(job.id.0.as_str())
+    .bind(&job.title)
+    .bind(&job.description)
+    .bind(enum_str(job.state))
+    .bind(&result_json)
+    .bind(job.run.0.as_str())
+    .bind(job.started_at)
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Ok(false);
+    }
+    event(
+        state,
+        EventKind::TaskCreated,
+        job.id,
+        serde_json::json!({
+            "task_id": job.id, "title": job.title, "priority": 0, "tags": [],
+            "run_id": job.run,
+        }),
+    )
+    .await?;
+    if let Some(content) = stdout.filter(|s| !s.is_empty()) {
+        crate::artifacts::insert_exec_stdout(state, job.id, content, now).await?;
+    }
+    let kind = match job.state {
+        TaskState::Completed => EventKind::TaskCompleted,
+        _ => EventKind::TaskFailed,
+    };
+    event(
+        state,
+        kind,
+        job.id,
+        serde_json::json!({
+            "task_id": job.id, "owner_id": null, "title": job.title,
+            "tags": [], "result": job.result,
+        }),
+    )
+    .await?;
+    Ok(true)
+}
+
 /// The schedule's newest job that is still open, if any (at most one by
 /// the policies: skip while running, replace while undelivered).
 pub async fn open_occurrence(
