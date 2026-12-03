@@ -6,4 +6,8 @@ ignore = [
   # even for this SQLite-only build; `cargo tree -i rsa -e all --target all`
   # prints nothing. Revisit if tower ever enables a MySQL driver.
   "RUSTSEC-2023-0071",
+  # libsqlite3-sys bundled SQLite CVE-2026-119375 — sqlx 0.8.6 pins
+  # =0.30.1 and sqlx 0.9 pins <0.38, neither has the fix (>=0.39).
+  # Revisit when sqlx allows a fixed libsqlite3-sys.
+  "RUSTSEC-2026-0459",
 ]
