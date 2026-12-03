@@ -138,10 +138,15 @@ async fn execute(spec: &ExecSpec) -> Ended {
     if let Some(cwd) = &spec.cwd {
         cmd.current_dir(cwd);
     }
+    // its own process group, so timeout and cancel reach a shell's children
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return failed(format!("spawn failed: {e}"), String::new()),
     };
+    // declared after `child`, so an abort (run cancel) drops it first
+    let mut group = GroupKill(child.id());
     let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
         return failed("spawn failed: no pipes".into(), String::new());
     };
@@ -156,8 +161,12 @@ async fn execute(spec: &ExecSpec) -> Ended {
     })
     .await;
     let ((stdout, cut), stderr, status) = match waited {
-        Ok(done) => done,
+        Ok(done) => {
+            group.disarm();
+            done
+        }
         Err(_) => {
+            drop(group);
             let _ = child.kill().await;
             return failed(
                 format!("timed out after {} s", spec.timeout_s),
@@ -198,6 +207,39 @@ async fn execute(spec: &ExecSpec) -> Ended {
         stdout,
     }
 }
+
+/// Kills the command's process group (its id is the child's pid) when
+/// dropped armed: on timeout, and when the runner is aborted by run cancel.
+/// Disarmed once the command ended within its time.
+struct GroupKill(Option<u32>);
+
+impl GroupKill {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            kill_group(pgid);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_group(pgid: u32) {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+    let Ok(pgid) = i32::try_from(pgid) else {
+        return;
+    };
+    // ESRCH (the group is already gone) is fine
+    let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pgid: u32) {}
 
 #[cfg(unix)]
 fn signal_text(status: &std::process::ExitStatus) -> String {

@@ -1706,3 +1706,52 @@ async fn an_exec_only_workflow_needs_no_agents_and_a_schedule_can_start_it() {
     settle_exec(&ctx, &scheduled, "run").await;
     assert_eq!(reload(&ctx, &scheduled).await.state, RunState::Completed);
 }
+
+/// Whether a process whose command line contains `pattern` is running.
+fn process_running(pattern: &str) -> bool {
+    std::process::Command::new("pgrep")
+        .args(["-f", pattern])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Wait (at most 3 s) until `process_running(pattern)` is `want`.
+async fn wait_process(pattern: &str, want: bool) -> bool {
+    for _ in 0..150 {
+        if process_running(pattern) == want {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn cancel_and_timeout_kill_the_commands_whole_process_group() {
+    let ctx = common::boot().await;
+    // a shell whose child does the work: killing only `sh` would leave it
+    let cancel = r#"["sh", "-c", "sleep 31.71; true"]"#;
+    apply(&ctx, &exec_only("group-cancel", cancel, "")).await;
+    let run = start(&ctx, "group-cancel", json!({})).await;
+    assert!(wait_process("sleep 31.71", true).await, "the child started");
+    workflows::cancel_run(&ctx.state, &run.id, T0)
+        .await
+        .unwrap();
+    assert!(
+        wait_process("sleep 31.71", false).await,
+        "cancel left the shell's child running"
+    );
+
+    let slow = r#"["sh", "-c", "sleep 31.72; true"]"#;
+    apply(&ctx, &exec_only("group-timeout", slow, "timeout_s = 1")).await;
+    let run = start(&ctx, "group-timeout", json!({})).await;
+    assert!(wait_process("sleep 31.72", true).await, "the child started");
+    let step = settle_exec(&ctx, &run, "run").await;
+    assert!(step.error.unwrap().contains("timed out after 1 s"));
+    assert!(
+        wait_process("sleep 31.72", false).await,
+        "the timeout left the shell's child running"
+    );
+}
