@@ -308,6 +308,7 @@ mod tests {
             (6, "7d92d2302e1a553a40328b411434dcdf92e78efdf86ec3de1544b2326a349ee8b1da992631e06379f3500b773b961255"),
             (7, "5d0a100bdad390487d7741b996f1cbfc705f664b83efc67037687dcda21541a2f39f7dbcfe135215f85e0c4c9fac3055"),
             (8, "b0a22df67cf3bd6f2392d352bc6e911e6b65b28be6bd0eb05bf4f06c2a5352015e578be79186affc409567e4dc8592bc"),
+            (9, "16bfef0a3be724df3fba0321d18de514c11267c12861a8070668841bc893fef0bcf67c907928279e3a66cc4526869beb"),
         ];
         let found: Vec<(i64, String)> = sqlx::migrate!("./migrations")
             .iter()

@@ -401,6 +401,9 @@ fn print_show(v: &Value) {
             let o: Vec<&str> = o.iter().filter_map(Value::as_str).collect();
             line.push_str(&format!("  outcomes: {}", o.join(", ")));
         }
+        if let Some(m) = n["model"].as_str() {
+            line.push_str(&format!("  model: {m}"));
+        }
         if n["join"] == "all" {
             line.push_str("  join: all");
         }

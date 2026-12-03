@@ -618,6 +618,9 @@ pub fn lease_cell(t: &Task, now: i64) -> (String, Style) {
     if t.hook == Some(HookPhase::Pre) {
         return ("pre-run".into(), Style::new().fg(Color::Yellow));
     }
+    if t.hook == Some(HookPhase::Switch) {
+        return ("switch".into(), Style::new().fg(Color::Yellow));
+    }
     match t.lease_expires_at {
         Some(e) if e <= now => ("expired".into(), Style::new().fg(Color::Red)),
         Some(e) if e - now < 15_000 => (fmt::countdown(e - now), Style::new().fg(Color::Yellow)),
@@ -810,6 +813,7 @@ fn lifecycle_lines(
     let running = match hook {
         Some(HookPhase::Pre) => "pre-run prompt running (lease paused)",
         Some(HookPhase::Post) => "post-run prompt running (owner busy)",
+        Some(HookPhase::Switch) => "model switch running (lease paused)",
         None => return,
     };
     lines.push(Line::styled(

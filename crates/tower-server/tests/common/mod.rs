@@ -150,6 +150,28 @@ impl Ctx {
         .unwrap();
     }
 
+    /// Spawn an agent row + fake pane, with a model recorded on the row.
+    pub async fn spawn_with_model(&self, name: &str, kind: &str, model: Option<&str>) {
+        tower_server::sessions::spawn(
+            &self.state,
+            tower_server::sessions::SpawnRequest {
+                name: name.into(),
+                kind: Some(kind.into()),
+                workdir: Some("/tmp".into()),
+                worktree: false,
+                adopt: false,
+                resume: None,
+                continue_last: false,
+                prompt: None,
+                permissions: None,
+                model: model.map(str::to_string),
+                args: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    }
+
     /// Agent → operator question/approval; returns the message id.
     pub async fn ask_operator(&self, agent: &str, kind: &str, deadline_s: i64) -> String {
         let (status, v) = self

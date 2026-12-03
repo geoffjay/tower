@@ -86,6 +86,13 @@ pub struct Task {
     pub hook: Option<HookPhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
+    /// Model this job runs on (set by a workflow node; switches the
+    /// harness at delivery when it differs from the agent's, #75).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Extra harness args recorded for per-job sessions (#75, #72).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }

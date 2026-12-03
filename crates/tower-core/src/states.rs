@@ -110,11 +110,12 @@ impl TaskState {
     }
 }
 
-/// Which lifecycle prompt is in flight on a job (D§5.2.3): `pre` before
-/// its job prompt, `post` after its owner closed it.
+/// Which lifecycle prompt is in flight on a job (D§5.2.3): `switch` for
+/// the model switch before `pre`, `post` after its owner closed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HookPhase {
+    Switch,
     Pre,
     Post,
 }
@@ -122,6 +123,7 @@ pub enum HookPhase {
 impl HookPhase {
     pub fn as_str(&self) -> &'static str {
         match self {
+            HookPhase::Switch => "switch",
             HookPhase::Pre => "pre",
             HookPhase::Post => "post",
         }
