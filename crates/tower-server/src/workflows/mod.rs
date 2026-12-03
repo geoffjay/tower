@@ -1382,7 +1382,7 @@ impl<'a> Engine<'a> {
             return self.fail(&step, "step has no job id".into()).await;
         };
         let ctx = self.render_context().await?;
-        let prompt = def::render(&node.prompt, &ctx);
+        let prompt = def::render(node.prompt.as_deref().unwrap_or_default(), &ctx);
         let title = match &node.title {
             Some(t) => def::render(t, &ctx),
             None => format!("{}: {}", self.run.workflow_name, node.id),
@@ -1429,8 +1429,9 @@ impl<'a> Engine<'a> {
     /// The node's agent, or why there is none.
     async fn agent_for(&self, node: &Node) -> anyhow::Result<Result<tower_core::Agent, String>> {
         let name = match &node.agent {
-            AgentRef::Name(n) => n.clone(),
-            AgentRef::Mapped(m) => {
+            None => return Ok(Err(format!("node `{}` names no agent", node.id))),
+            Some(AgentRef::Name(n)) => n.clone(),
+            Some(AgentRef::Mapped(m)) => {
                 let outcome = self
                     .latest_completed(&m.from)
                     .await?
