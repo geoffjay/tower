@@ -481,7 +481,7 @@ the exit code picks the outcome:
 [[nodes]]
 id = "window"
 kind = "exec"
-command = ["sh", "-c", "scripts/window.sh --since {{ input.since }}"]
+command = ["scripts/window.sh", "--since", "{{ input.since }}"]
 cwd = "/srv/digest"                    # optional, absolute
 env = { DIGEST_RUN = "{{ run.id }}" }  # added to the server's environment
 timeout_s = 60                         # default 300, at most 86400
@@ -493,8 +493,16 @@ to = "aggregate"
 on = "ok"
 ```
 
+A template value stays inside its argv element; it is never shell code.
+To use `sh -c`, pass values through `env` and read them as `"$NAME"` in the
+script, for example `command = ["sh", "-c", "scripts/window.sh --since
+\"$SINCE\""]` with `env = { SINCE = "{{ input.since }}" }`; never put a
+template inside the script text.
+
 An unmapped non-zero exit, a signal, or the timeout fails the step
-(`exit 2: <stderr tail>`), and it follows a `failed` edge like a job.
+(`exit 2: <stderr tail>`), and it follows a `failed` edge like a job. The
+command runs in its own process group: the timeout and a run cancel kill
+the whole group, child processes included.
 stdout that is a JSON object with a string `summary` gives the step's
 `summary` and `data`; other stdout becomes the summary (cut to 2,000
 characters). The full stdout is an artifact named `stdout` on the step's

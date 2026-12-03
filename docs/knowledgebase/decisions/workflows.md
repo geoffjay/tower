@@ -127,9 +127,9 @@ What tower had before this decision (2026-11-04, code at migration 0006):
   - **Exit code**: a mapped code completes the step with that outcome;
     exit 0 not in the map completes it with no outcome; an unmapped
     non-zero exit fails it with `exit <n>: <stderr tail>` (last 4 KB of
-    stderr). A signal, a spawn error, or the timeout (the process is
-    killed: `timed out after <n> s`) fail it too. The outcome always
-    comes from the exit code.
+    stderr). A signal, a spawn error, or the timeout (the command's whole
+    process group is killed: `timed out after <n> s`) fail it too. The
+    outcome always comes from the exit code.
   - **stdout**: a JSON object with a string `summary` gives the step's
     `summary` and `data`; other stdout gives `summary` = stdout cut to
     2,000 characters, and JSON with no `summary` becomes `data` when it
@@ -140,10 +140,16 @@ What tower had before this decision (2026-11-04, code at migration 0006):
     `workflow`, no owner, never dispatched) holding the result, then the
     `stdout` artifact, then the `task.completed`/`task.failed` event. The
     consumer closes the step from that event like any job step.
-  - **Cancel and restart**: canceling the run kills a running command and
-    writes no result. A running exec step whose process is gone after a
-    server restart fails with `exec interrupted: the server restarted`;
-    it is not run again (commands may not be idempotent).
+  - **Cancel and restart**: the command runs in its own process group, so
+    a shell's child processes belong to it. Canceling the run kills the
+    whole group and writes no result. A running exec step whose process
+    is gone after a server restart fails with `exec interrupted: the
+    server restarted`; it is not run again (commands may not be
+    idempotent).
+  - **Templates and shells**: a template value is one argv element, never
+    shell code. With `sh -c`, pass values through `env` and read them as
+    `"$NAME"` in the script; a template inside the script text would run
+    run input (and event fields) as shell code.
 
   A tool step is not an agent process, so the herdr-only rule for agents
   still holds. Running commands as the server's user is one reason
