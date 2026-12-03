@@ -604,13 +604,20 @@ pub async fn runs_of_schedule(
 pub async fn show_run(state: &AppState, id: &RunId) -> anyhow::Result<Value> {
     let run = require_run(state, id).await?;
     let steps = steps_of(state, id).await?;
+    let def = definition(state, &run.workflow_id, run.version).await?;
     let waiting_for = if run.state == RunState::Waiting {
-        let def = definition(state, &run.workflow_id, run.version).await?;
         claims::waiting_for(state, &run, &def).await?
     } else {
         Vec::new()
     };
-    Ok(json!({ "run": run, "steps": steps, "waiting_for": waiting_for }))
+    // exec nodes have no agent: surfaces show `exec <argv0>` for their steps
+    let exec: Map<String, Value> = def
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Exec)
+        .map(|n| (n.id.clone(), json!(n.command.first())))
+        .collect();
+    Ok(json!({ "run": run, "steps": steps, "waiting_for": waiting_for, "exec": exec }))
 }
 
 pub async fn get_run(state: &AppState, id: &RunId) -> anyhow::Result<Option<WorkflowRun>> {
