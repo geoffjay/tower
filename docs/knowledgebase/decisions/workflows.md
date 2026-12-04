@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: Workflows — graphs of jobs, routed by outcomes, driven by the event log
-description: "Accepted: a workflow is a versioned graph of job and exec nodes. Edges route on a node's outcome, with fan-out, join, and bounded loops. Each step hands a bounded summary (and its artifacts) to the next. Runs start manually, from a schedule, or from an event. An in-process engine follows the events table from a durable cursor. A2A is not needed inside one deployment. Exec nodes (argv on the tower host, exit code → outcome) are built (2026-12-03); remote exec and on-demand agents are follow-ups."
+description: "Accepted: a workflow is a versioned graph of job and exec nodes. Edges route on a node's outcome, with fan-out, join, and bounded loops. Each step hands a bounded summary (and its artifacts) to the next. Runs start manually, from a schedule, or from an event. An in-process engine follows the events table from a durable cursor. A2A is not needed inside one deployment. Exec nodes (argv on the tower host, exit code → outcome) are built (2026-12-03); remote exec and on-demand agents are follow-ups. A job node may set per-node `model` and `args` (2026-12-03, #75): the model switches the harness at delivery when it differs from the agent's."
 tags:
   - decision
   - workflows
@@ -109,9 +109,26 @@ What tower had before this decision (2026-11-04, code at migration 0006):
   `job` node whose agent is chosen from an earlier outcome:
   `agent = { from = "triage", map = { build = "builder", design = "designer" } }`.
   The node can set the job's `title`, `pre_run`/`post_run`, `priority`,
-  `lease_s`, and `max_attempts`. Untargeted jobs are never auto-assigned
-  ([§5.2.2](../concepts/design/05-core-objects.md)), so the definition must
-  name an agent or a mapping to one.
+  `lease_s`, `max_attempts`, `model`, and `args`. Untargeted jobs are
+  never auto-assigned ([§5.2.2](../concepts/design/05-core-objects.md)),
+  so the definition must name an agent or a mapping to one.
+- **Per-node `model` and `args`** (added 2026-12-03, geoffjay/tower#75):
+  a job node may set `model = "<id>"` and `args = ["--flag", …]`, and
+  both are copied onto the job it creates (`tasks.model`, `tasks.args`,
+  [D§5.2.4](../concepts/design/05-core-objects.md)). `model` overrides
+  the agent's own for that job only: at delivery, when it differs from
+  the agent row's `model`, tower types the harness's model-switch
+  command before the pre-run prompt and the delegation
+  ([D§8.6](../concepts/design/08-harness-layer.md)); a kind with no
+  switch command makes `apply` fail naming the node (and a delivery
+  whose kind changed underneath refuses the same way). `args` reach
+  the harness only at session start, so they are recorded on the job
+  but applied when per-job sessions land (#72); with the agent's
+  long-lived session they are inert. No `model` and no differing
+  switch means no switch. A per-job session with `--model` at start
+  (#72) replaces the typed switch for kinds that take `--model` at
+  spawn and have no switch command (opencode); until then, opencode
+  nodes with `model` fail `apply`.
 - **`exec`** (built 2026-12-03, geoffjay/tower#76): tower runs a command
   on the tower host as the server's user, outside the engine lock. Fields:
   `command` (argv, required, never a shell string; `["sh", "-c", "…"]`
@@ -413,10 +430,13 @@ when it changed. Validation checks: node ids are unique slugs, edges name
 real nodes, `on` values are declared outcomes (or `completed`/`failed`),
 a mapped agent's `from` node declares every mapped outcome, every loop
 has a guard (a node on it with `max_visits`), some node has no incoming
-edge (a start), agents named by the
-definition exist, templates refer only to known names. Templates are a
-small `{{ path }}` substitution, not a template engine: `{{ input.<key> }}`,
-`{{ run.id }}`, `{{ nodes.<id>.outcome }}`, `{{ nodes.<id>.summary }}`,
+edge (a start), agents named by the definition exist, templates refer
+only to known names, a node setting `model` names an agent whose kind
+has a model-switch command
+([D§8.6](../concepts/design/08-harness-layer.md)) — an unsupported kind
+fails naming the node. Templates are a small `{{ path }}` substitution,
+not a template engine: `{{ input.<key> }}`, `{{ run.id }}`,
+`{{ nodes.<id>.outcome }}`, `{{ nodes.<id>.summary }}`,
 `{{ nodes.<id>.data.<path> }}`, and in event-trigger inputs
 `{{ event.<path> }}`. An unknown root or undeclared input is an apply
 error; a node that has not run yet renders as empty text.
@@ -608,6 +628,10 @@ on = "failed"
    [on-demand agents](../concepts/on-demand-agents.md): a workflow job for
    a defined-but-stopped agent starts it. Decide that together with the
    on-demand question.
+6. **Per-node `model` and `args`** (added 2026-12-03, #75): accepted —
+   the delivery-time switch of [§2](#2-node-kinds), with per-job
+   sessions' `--model` at start (#72) replacing the typed switch where
+   a kind has no switch command.
 
 ## Consequences
 
@@ -626,4 +650,6 @@ on = "failed"
   started from `serve.rs` next to the pump and the sweeper.
 - Follow-ups: remote exec through the node agent, on-demand agents for
   workflow jobs, webhook triggers, gate nodes, TUI and web views of runs,
-  branch expressions, the operator agent's (`agent/`) workflow tool.
+  branch expressions, the operator agent's (`agent/`) workflow tool,
+  per-job sessions (#72) so a node's `args` and `model` apply at session
+  start, job usage records (#73) reading the model tower switched to.

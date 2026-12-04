@@ -43,12 +43,19 @@ pub fn prompt_text(s: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// After a successful assignment: the delegation, preceded by the job's
-/// pre-run prompt when the assignment marked one.
+/// After a successful assignment: the model switch, then the delegation —
+/// with the job's pre-run prompt between them when the assignment marked
+/// one (D§5.2.4, #75). `hook` holds the last phase that has not settled:
+/// `switch` when only the switch runs, `pre` when a pre-run prompt follows
+/// (the switch is recorded but does not need its own mark — it always
+/// runs first inside the same runner).
 pub async fn deliver(state: &AppState, agent: &Agent, task: &Task, by: &str) {
-    if task.hook != Some(HookPhase::Pre) {
-        crate::tasks::notify_assignee(state, agent, task, by).await;
-        return;
+    match task.hook {
+        Some(HookPhase::Pre) | Some(HookPhase::Switch) => {}
+        _ => {
+            crate::tasks::notify_assignee(state, agent, task, by).await;
+            return;
+        }
     }
     let (state, agent, task, by) = (state.clone(), agent.clone(), task.clone(), by.to_string());
     tokio::spawn(async move {
@@ -73,9 +80,16 @@ pub fn closed(state: &AppState, owner: &Agent, task: &Task) {
 }
 
 async fn run_pre(state: &AppState, agent: &Agent, task: &Task, by: &str) -> anyhow::Result<()> {
-    let text = task.pre_run.as_deref().unwrap_or_default();
-    let outcome = run_prompt(state, agent, task, HookPhase::Pre, text).await;
-    record(state, task, agent, HookPhase::Pre, outcome).await;
+    // the model switch first (D§5.2.4): recorded on the trail; never
+    // blocks the job — a failure leaves the agent on its own model
+    if let crate::tasks::ModelSwitch::Switch(cmd) = crate::tasks::needs_switch(agent, task) {
+        let outcome = run_prompt(state, agent, task, HookPhase::Switch, &cmd).await;
+        record(state, task, agent, HookPhase::Switch, outcome).await;
+    }
+    if let Some(text) = task.pre_run.as_deref() {
+        let outcome = run_prompt(state, agent, task, HookPhase::Pre, text).await;
+        record(state, task, agent, HookPhase::Pre, outcome).await;
+    }
     // clear the mark and restart the lease in one step — unless cancel,
     // release, or a reassignment took this delivery away meanwhile
     let now = tower_core::now_ms();
@@ -83,7 +97,7 @@ async fn run_pre(state: &AppState, agent: &Agent, task: &Task, by: &str) -> anyh
         "UPDATE tasks SET hook = NULL, updated_at = ?1,
                 lease_expires_at = CASE WHEN state IN ('assigned','working','input-required')
                                         THEN ?1 + lease_s * 1000 ELSE lease_expires_at END
-         WHERE id = ?2 AND owner_id = ?3 AND hook = 'pre'",
+         WHERE id = ?2 AND owner_id = ?3 AND hook IN ('pre','switch')",
     )
     .bind(now)
     .bind(task.id.0.as_str())
@@ -249,10 +263,10 @@ pub async fn recover(state: &AppState) -> anyhow::Result<usize> {
             continue;
         }
         cleared += 1;
-        let phase = if hook == "post" {
-            HookPhase::Post
-        } else {
-            HookPhase::Pre
+        let phase = match hook.as_str() {
+            "post" => HookPhase::Post,
+            "switch" => HookPhase::Switch,
+            _ => HookPhase::Pre,
         };
         event(
             state,
