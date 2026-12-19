@@ -1,69 +1,80 @@
 ---
 type: Concept
-title: On-demand agents (undecided)
-description: Open question, not a decision - should tower keep named agents running and idle until a job arrives, or define them without launching and start one when a job is due? Current behavior, the trade-offs, middle-ground shapes and the questions to settle first.
+title: On-demand agents (decided)
+description: "Was the open question - should tower define agents without launching and start one when a job is due? Answered by the on-demand agents decision (2026-12-18): define without launch via desired_state, dispatcher launches stopped targets for all reserved jobs, per-agent idle_stop_s stops them after, direct prompts start then deliver. Kept for the fleet data and the question history."
 tags:
   - agents
   - jobs
   - dispatch
   - lifecycle
-  - open-question
-status: draft
+status: stable
 generated:
   by: omp/claude-opus-5-5
-  at: "2026-11-03T00:00:00Z"
+  at: "2026-12-18T12:00:00Z"
 sources:
-  - resource: crates/tower-server/src/tasks.rs
-    title: dispatch_for / dispatch_all (reserved delivery)
-  - resource: crates/tower-server/src/sessions.rs
-    title: spawn, resume/continue, stop
+  - resource: docs/knowledgebase/decisions/on-demand-agents.md
+    title: the decision this question settled into
+  - resource: git:340c189:crates/tower-server/src/tasks.rs
+    title: dispatch_for / dispatch_all (reserved delivery, as of the question)
+  - resource: git:340c189:crates/tower-server/src/sessions.rs
+    title: spawn, resume/continue, stop (as of the question)
 ---
 
-# On-demand agents (undecided)
+# On-demand agents (decided)
 
-**Status: open.** This records a question being thought about, not a
-direction. Nothing here is design ([D§](design/)) or a decision
-(`decisions/`). If it settles, the outcome goes into a decision doc and
-the affected design sections first, per `AGENTS.md`.
+**Status: settled 2026-12-18.** The open question below was answered by
+the [on-demand agents decision](../decisions/on-demand-agents.md) —
+define without launching (`desired_state` written for the first time),
+the dispatcher launches a stopped target for **every** due reserved job,
+launch failures charge the job's `max_attempts`, a per-agent
+`idle_stop_s` (recommended, ratification pending) stops a settled agent,
+and direct prompts start the agent first. The fleet data and the
+question as asked are kept below; the sub-questions map to the decision
+as noted. Nothing here is design — the amendments live in the
+design docs and the decision.
 
-The question: an agent today must be running and `idle` before a job can
-reach it. Would it be better to **define** a named agent without launching
-it, and have tower **start it when a job for it is due**?
+## The question as asked (2026-11-03)
 
-Both sides look right in different cases. Always-on is simple and
-immediate. On-demand looks better for most of the fleet, which spends most
-of its time waiting.
+An agent today must be running and `idle` before a job can reach it.
+Would it be better to **define** a named agent without launching it,
+and have tower **start it when a job for it is due**?
 
-## What tower does today
+Both sides looked right in different cases. Always-on is simple and
+immediate. On-demand looked better for most of the fleet, which spends
+most of its time waiting.
 
-- **Definition and launch are one step.** `tower spawn` inserts the agent
-  row and starts the harness in the same call (`sessions.rs`, `spawn`).
-  There is no way to create a named agent that is not running.
-- **Only running agents get jobs.** The dispatcher delivers a reserved job
-  only when its target's row is `idle` or `done` and it owns no open job
-  (`tasks.rs`, `dispatch_for`; [D§5.2.2](design/05-core-objects.md)). It
-  runs when the target becomes `idle`/`done`, when its job closes, and on
-  the ~10 s sweep.
-- **Untargeted jobs are never auto-assigned.** They wait for
-  `tower task assign`. Picking an agent for them is the orchestrator/router
-  role, still open question 8 in
+## What tower did then (v0.10.0 era)
+
+- **Definition and launch were one step.** `tower spawn` inserted the
+  agent row and started the harness in the same call (`sessions.rs`,
+  `spawn`). There was no way to create a named agent that was not
+  running.
+- **Only running agents got jobs.** The dispatcher delivered a reserved
+  job only when its target's row was `idle` or `done` and it owned no
+  open job (`tasks.rs`, `dispatch_for`;
+  [D§5.2.2](design/05-core-objects.md)). It ran when the target became
+  `idle`/`done`, when its job closed, and on the ~10 s sweep.
+- **Untargeted jobs were never auto-assigned.** They waited for
+  `tower task assign`. Picking an agent for them is the
+  orchestrator/router role, still open question 8 in
   [D§17](design/17-open-questions.md).
-- **A stopped agent keeps its identity.** `tower stop <name>` (without
-  `--remove`) marks the row `dead` and clears its pane, but the row keeps
-  its id, jobs and schedules. Reserved jobs for it wait
+- **A stopped agent kept its identity.** `tower stop <name>` (without
+  `--remove`) marked the row `dead` and cleared its pane, but the row
+  kept its id, jobs and schedules. Reserved jobs for it waited
   ([scheduled jobs decision](../decisions/scheduled-jobs.md): "dead /
-  blocked / busy -> waits"). Nothing restarts it:
-  `tower spawn <name> --continue` / `--resume` does, by hand
-  ([D§9.2](design/09-server-modules.md)), and the waiting job is delivered
-  once it reaches `idle`.
-- **`desired_state` is unused.** The agents table has
+  blocked / busy -> waits"). Nothing restarted it:
+  `tower spawn <name> --continue` / `--resume` did, by hand
+  ([D§9.2](design/09-server-modules.md)), and the waiting job was
+  delivered once it reached `idle`.
+- **`desired_state` was unused.** The agents table had
   `desired_state TEXT ... -- running | stopped`
-  ([D§6](design/06-data-model.md)) and the TUI shows "stopped", but no
-  server code writes `stopped` and the dispatcher ignores the field.
+  ([D§6](design/06-data-model.md)) and the TUI showed "stopped", but no
+  server code wrote `stopped` and the dispatcher ignored the field.
 
-So most of the parts for on-demand already exist: a `dead` row that keeps
-its jobs, `resume`/`continue` that relaunch it in place, and reserved jobs
-that wait. The missing part is the dispatcher starting the agent itself.
+Most of the parts for on-demand already existed: a `dead` row that
+  kept its jobs, `resume`/`continue` that relaunched it in place, and
+  reserved jobs that waited. The missing part was the dispatcher
+  starting the agent itself — which is what the decision added.
 
 ## The fleet this would apply to (2026-11-03)
 
@@ -80,9 +91,9 @@ that wait. The missing part is the dispatcher starting the agent itself.
 On these numbers, a typical agent works for minutes, five times a day, and
 sits idle for the rest of the day.
 
-## The two models
+## The two models, as compared then
 
-| | Always-on (today) | On-demand |
+| | Always-on (then) | On-demand |
 |---|---|---|
 | Job start | Immediate | Harness launch plus time to reach `idle` (seconds; not measured) |
 | Idle cost | A harness process and herdr pane per agent; no model tokens while idle | None |
@@ -92,9 +103,9 @@ sits idle for the rest of the day.
 | Direct prompts | `tower prompt` reaches it any time | A stopped agent must start first, be refused, or queue the prompt |
 | Simplicity | No new states or loops | New lifecycle loop in the server |
 
-## Middle-ground shapes
+## Middle-ground shapes considered
 
-These are not exclusive.
+These were not exclusive.
 
 1. **Per-agent policy.** Each agent is `always` or `on-demand`. Busy,
    interactive agents stay up; scheduled specialists start when needed.
@@ -109,9 +120,12 @@ These are not exclusive.
    a timeout. Smallest change, least benefit: someone still has to start
    them.
 
-## What on-demand would need
+The decision took shape 2 (as per-agent `idle_stop_s`), with shape 1
+covered by the `never` value, shape 3 kept as a follow-up, and shape 4
+rejected (see the decision's rejected alternatives). Shape 4's inverse
+— start but never stop — was rejected too.
 
-If on-demand were chosen, roughly:
+## What on-demand would need, as sketched then
 
 - **Define without launching.** A verb or flag that writes the row with
   the launch spec (kind, model, args, workdir, worktree) and
@@ -129,36 +143,39 @@ If on-demand were chosen, roughly:
   [D§9.5](design/09-server-modules.md)), so an unreachable node is one
   more launch failure.
 
-## Questions to settle first
+The decision followed this sketch closely; the divergence is that the
+launch-failure limit is the job's own `max_attempts` (no separate
+counter), and remote machines stay a follow-up.
 
-1. **Memory between runs.** Should a scheduled agent remember its previous
-   run (an issue allocator knowing what it allocated two hours ago), or
-   start clean? Today it remembers, because nothing clears it. On-demand
-   forces an explicit choice: fresh launch, `--continue`, or `--resume`.
-2. **Which agents are which.** Is the distinction "scheduled specialist vs
-   interactive collaborator"? Does any agent need to stay up because a
-   person talks to it directly?
-3. **Launch latency tolerance.** Is a launch delay before each job fine for
-   scheduled work? It probably is for jobs that run on a 2-hour cadence; is
-   it for jobs someone queues and watches?
-4. **Blocked agents.** An on-demand agent waiting on an inbox answer must
-   not be stopped by an idle timeout. Its job's lease already pauses
-   (`blocked` moves the job to `input-required`, `tasks.rs`
-   `sync_agent_state`); does `blocked` also hold the agent up indefinitely?
-5. **Direct prompts to a stopped agent.** Start it, refuse, or hold the
-   prompt as a message until it is next up?
-6. **Worktrees.** A persistent worktree per agent (today), or a fresh one
-   per job when the agent starts per job?
-7. **Visibility.** Panes appearing and disappearing in herdr and in the
-   Herdr app's Agents panel: is that useful (activity at a glance) or
-   noise?
-8. **Untargeted jobs.** On-demand only covers jobs reserved for a named
-   agent. Does this change the shape of the future orchestrator (it could
-   pick a *definition* and have tower start it), and should the two be
-   decided together?
+## Questions to settle first, and where they settled
+
+1. **Memory between runs.** Should a scheduled agent remember its
+   previous run, or start clean? Settled: **fresh session every launch**
+   (decision §7, operator item 1), with a per-agent `launch_mode` as a
+   follow-up.
+2. **Which agents are which.** Settled by shape: no on-demand flag —
+   `idle_stop_s = never` is always-on (decision §4).
+3. **Launch latency tolerance.** Answered by the warm window: closely
+   spaced jobs keep a warm harness; spaced-out ones pay the launch. The
+   M0 spike in the plan measures it.
+4. **Blocked agents.** Settled: `blocked` holds the agent indefinitely —
+   never idle-stopped (decision §4, blocked-hold).
+5. **Direct prompts to a stopped agent.** Settled: **start it, then
+   deliver** (decision §5; recommended, ratification pending).
+6. **Worktrees.** Settled: **persistent per agent**, unchanged
+   (decision §6; recommended, ratification pending).
+7. **Visibility.** Accepted: panes appearing and disappearing are the
+   activity signal (decision §9).
+8. **Untargeted jobs.** Stays open with the orchestrator question
+   ([D§17.8](design/17-open-questions.md)); the decision notes the
+   orchestrator may one day pick a definition (decision §9).
 
 ## Related
 
+- [On-demand agents decision](../decisions/on-demand-agents.md): the
+  outcome, with rejected alternatives and pending ratifications.
+- [Phase 8 plan](../plans/phase-8-on-demand-agents.md): milestones and
+  the M0 launch-latency spike.
 - [D§5.2.1-5.2.3](design/05-core-objects.md): job queue, reservations,
   lifecycle prompts.
 - [D§9.1-9.2](design/09-server-modules.md): inventory reconcile, sessions
