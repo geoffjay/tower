@@ -156,6 +156,18 @@ Migration 0009 (`agents.idle_stop_s`, `agents.launching`).
   (4) break one agent's launch spec — its reserved job requeues per
   `max_attempts` and fails `launch_failed` with an inbox item. Record
   in the log below.
+- **T5.6 On-demand in practice.** No new metrics infrastructure
+  ([D§15](../concepts/design/15-observability.md) keeps `/metrics`
+  optional and off): read the payoff straight from the event log the
+  run above already produced. Record in the Verification log, next to
+  S8.A's numbers: per agent — queue wait (job created → reserved job
+  delivered), launch latency (launch → `agent.state` `idle`, cross-checked
+  against S8.A), work duration (delivery → job closed), and time-to-stop
+  (work settled → stop). Compare a stopped fleet's live process/RSS
+  footprint against the always-on baseline. These are one-off SQL reads
+  over `events` (and `ps` for RSS), not a built surface; they show the
+  operator what on-demand buys and cost it. Verify: the numbers are
+  recorded in the log with the queries used to produce them.
 
 ## Backlog (follow-ups from the decision §11)
 
