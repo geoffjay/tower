@@ -13,5 +13,6 @@ Plans for the tower project.
 * [Phase 5 — Multi-machine](phase-5-multi-machine.md) - remote nodes, single coordinator, cross-machine assignment.
 * [Phase 6 — A2A edge](phase-6-a2a-edge.md) - Agent Card + A2A delegation.
 * [Phase 7 — Workflows](phase-7-workflows.md) - complete; versioned graphs of job nodes, outcome routing, joins and bounded loops, summary + artifact hand-off, manual / schedule / event triggers, event-log engine.
+* [Phase 8 — On-demand agents](phase-8-on-demand-agents.md) - not started; define an agent without launching it, dispatcher launch step for due reserved jobs with failure accounting, per-agent `idle_stop_s` idle-stop with blocked-hold, start-then-deliver for direct prompts.
 * [Agent output copy dialog](agent-output-copy-dialog.md) - stable; plan B chosen: tower-agents opens a read-only, copyable snapshot dialog of an agent's screen in the Herdr app.
 * [Release management](release-management.md) - tag-push releases: CI gate, cross-platform tarballs, Homebrew tap, AUR.

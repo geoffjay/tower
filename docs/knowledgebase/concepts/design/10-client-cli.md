@@ -94,4 +94,4 @@ reserved for it (workflow step, schedule firing, manual reservation) or
 the first direct prompt starts it. `tower ps` shows defined agents with
 their desired state; `tower stop` on a live agent now also says "stay
 down" (`desired_state = 'stopped'`). The verb shape is recorded as an
-amendment in [docs/getting-started.md](../../getting-started.md).
+amendment in [docs/getting-started.md](../../../getting-started.md).
