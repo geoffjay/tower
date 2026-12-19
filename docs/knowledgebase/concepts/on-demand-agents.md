@@ -27,7 +27,7 @@ the [on-demand agents decision](../decisions/on-demand-agents.md) —
 define without launching (`desired_state` written for the first time),
 the dispatcher launches a stopped target for **every** due reserved job,
 launch failures charge the job's `max_attempts`, a per-agent
-`idle_stop_s` (recommended, ratification pending) stops a settled agent,
+`idle_stop_s` stops a settled agent,
 and direct prompts start the agent first. The fleet data and the
 question as asked are kept below; the sub-questions map to the decision
 as noted. Nothing here is design — the amendments live in the
@@ -161,9 +161,9 @@ counter), and remote machines stay a follow-up.
 4. **Blocked agents.** Settled: `blocked` holds the agent indefinitely —
    never idle-stopped (decision §4, blocked-hold).
 5. **Direct prompts to a stopped agent.** Settled: **start it, then
-   deliver** (decision §5; recommended, ratification pending).
+   deliver** (decision §5).
 6. **Worktrees.** Settled: **persistent per agent**, unchanged
-   (decision §6; recommended, ratification pending).
+   (decision §6).
 7. **Visibility.** Accepted: panes appearing and disappearing are the
    activity signal (decision §9).
 8. **Untargeted jobs.** Stays open with the orchestrator question
@@ -173,7 +173,7 @@ counter), and remote machines stay a follow-up.
 ## Related
 
 - [On-demand agents decision](../decisions/on-demand-agents.md): the
-  outcome, with rejected alternatives and pending ratifications.
+  outcome, with rejected alternatives.
 - [Phase 8 plan](../plans/phase-8-on-demand-agents.md): milestones and
   the M0 launch-latency spike.
 - [D§5.2.1-5.2.3](design/05-core-objects.md): job queue, reservations,

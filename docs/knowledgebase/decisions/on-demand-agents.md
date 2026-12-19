@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: On-demand agents — define without launching, dispatcher starts and stops
-description: "Accepted: an agent can be defined without launching it (desired_state = stopped, written for the first time). The dispatcher launches a stopped target when a reserved job for it is due, via a per-agent starting mark, and delivers when it reaches idle; failed launches charge the job's max_attempts. Direct prompts start a stopped agent first. A per-agent idle_stop_s stops a settled agent with nothing reserved. Operator decisions 1-2 settled 2026-12-18; 3-5 recommended, ratification pending. launch_mode, pre-warm, and remote-machine launch are follow-ups."
+description: "Accepted: an agent can be defined without launching it (desired_state = stopped, written for the first time). The dispatcher launches a stopped target when a reserved job for it is due, via a per-agent starting mark, and delivers when it reaches idle; failed launches charge the job's max_attempts. Direct prompts start a stopped agent first. A per-agent idle_stop_s stops a settled agent with nothing reserved. All five operator decisions settled 2026-12-18. launch_mode, pre-warm, and remote-machine launch are follow-ups."
 tags:
   - decision
   - agents
@@ -27,9 +27,8 @@ sources:
 
 # On-demand agents
 
-Date: 2026-12-18. Status: **accepted** (operator answers in
-[§10](#10-operator-decisions-2026-12-18); items 3-5 recommended,
-ratification pending). Resolves the
+Date: 2026-12-18. Status: **accepted** (all five operator answers in
+[§10](#10-operator-decisions-2026-12-18) settled 2026-12-18). Resolves the
 [on-demand open question](../concepts/on-demand-agents.md). Amends
 [§5](../concepts/design/05-core-objects.md), [§6](../concepts/design/06-data-model.md),
 [§9](../concepts/design/09-server-modules.md),
@@ -170,8 +169,8 @@ open job** — and not `blocked`, see below — the sweeper stops the
 harness and keeps the row (`state = 'dead'`,
 `desired_state = 'stopped'`).
 
-- **Per-agent `idle_stop_s`** (recommended, ratification pending —
-  item 3 of the operator decisions): seconds of idleness with nothing
+- **Per-agent `idle_stop_s`** (settled 2026-12-18, item 3 of the
+  operator decisions): seconds of idleness with nothing
   reserved before the stop. `never` (the default, preserving today's
   behavior) is an always-on desk agent; `0` stops the moment work
   settles; a value between is a warm window — closely spaced jobs
@@ -194,8 +193,8 @@ harness and keeps the row (`state = 'dead'`,
 
 `tower prompt` (and `ask`, `send`, and the MCP prompt paths) typed
 into a stopped agent with `desired_state = 'stopped'` **starts it,
-then delivers** (recommended, ratification pending — item 4). The
-prompt path runs the same launch step as the dispatcher — the starting
+then delivers** (settled, item 4). The prompt path runs the same launch
+step as the dispatcher — the starting
 mark makes the two idempotent against each other — and the text is
 delivered once the row reaches `idle`. The operator's answer reaches
 the agent a launch later; it is never dropped, never refused, and
@@ -204,8 +203,8 @@ never`) nothing changes: prompts type straight in.
 
 ### 6. Workdir and worktree unchanged
 
-A persistent workdir/worktree per agent (recommended, ratification
-pending — item 5): today's model. A launched agent runs where its row
+A persistent workdir/worktree per agent (settled, item
+5): today's model. A launched agent runs where its row
 says, reusing an existing worktree; a defined agent's worktree is
 created at its first launch, not at define. A fresh worktree per job
 is rejected below — work is per agent, not per job.
@@ -321,12 +320,11 @@ follow-up (§11), not in scope: the default is `new`, and
 3. **Idle policy: per-agent `idle_stop_s`** — `never` = always-on
    desk agent; `0` = stop when work settles; a warm window between.
    Blocked agents are never idle-stopped; stop only with nothing
-   else reserved and no open job. **Recommended, ratification
-   pending.**
+   else reserved and no open job. **Settled 2026-12-18.**
 4. **Direct prompts (prompt/ask/send/MCP) to a stopped agent: start
-   it, then deliver.** **Recommended, ratification pending.**
+   it, then deliver.** **Settled 2026-12-18.**
 5. **Workdir/worktree: persistent per agent** (today's model,
-   unchanged). **Recommended, ratification pending.**
+   unchanged). **Settled 2026-12-18.**
 
 ## 11. Follow-ups
 
