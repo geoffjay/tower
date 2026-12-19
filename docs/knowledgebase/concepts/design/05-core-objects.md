@@ -24,6 +24,20 @@ generated:
 An agent is a named, durable identity bound to a harness instance in a herdr
 pane. The process may come and go; the agent row persists (openrig's "seat").
 
+**Definition vs running pane** ([on-demand agents
+decision](../../decisions/on-demand-agents.md)): an agent can be **defined**
+without being launched — a row with its full launch spec (kind, model, args,
+workdir, worktree, permissions) and `desired_state = 'stopped'`,
+`state = 'dead'`. The row is a real agent: it holds reservations, owns
+schedules, can be named by a workflow, and receives direct prompts. The
+`desired_state` column (present since migration 0001, previously unused)
+is now written: `running` (tower wants a harness up) or `stopped` (tower
+launches one only to do work). `spawn` writes `running`; `stop` writes
+`stopped` — stopping is a statement, not just an observation; a dispatcher
+launch or a resume writes it back to `running`. A `dead` row with
+`desired_state = 'running'` (a crashed agent) is still not auto-restarted:
+`desired_state` is a launch policy for on-demand, not supervision.
+
 ```
 AgentState:
   unknown ──► launching ──► idle ──► working ──► done
@@ -171,6 +185,28 @@ table there is normative.
   entering `idle`/`done`, its open job closing, a run releasing it, and
   the ~10s sweep. Highest priority, then oldest, first. `task.assigned`
   records `by: "schedule:<id>"` for schedule jobs, else `"dispatch"`.
+- **Launch before availability** ([on-demand agents
+  decision](../../decisions/on-demand-agents.md)): a due reserved job (past
+  `not_before`, not held) whose target row is `dead` with
+  `desired_state = 'stopped'` gets its target **started** by the
+  dispatcher before the availability check — a fresh-session spawn, made
+  idempotent by a per-agent **starting mark** (the `hook`-mark shape, on
+  `agents`; cleared at a live state or launch failure, cleared at boot
+  like `hook`). One rule covers every reserved job — workflow steps,
+  schedule firings, manual reservations. Launch time is queue wait: the
+  lease still starts at delivery. A failed launch (or a launch that never
+  reaches a live state before its timeout) charges the job's
+  `attempt_count` like a lease expiry — at `max_attempts` the job fails
+  with `launch_failed` and raises an inbox item. Untargeted queued jobs
+  start nothing and are never auto-assigned.
+- **Idle-stop after settling** ([decision](../../decisions/on-demand-agents.md)):
+  the sweeper's ~10s tick also checks each live agent whose
+  `idle_stop_s` is set (NULL = `never`, today's behavior): `idle`/`done`,
+  nothing else reserved for it, no open job, and its idleness past
+  `idle_stop_s` → stop the harness, keep the row (`state = 'dead'`,
+  `desired_state = 'stopped'`). A `blocked` agent is never idle-stopped —
+  a human is in the loop (blocked-hold); the check runs only when
+  `idle`/`done`.
 - **Free agent** ([decision](../../decisions/agent-availability.md)):
   row `idle`/`done`, no open job (one job per agent), none of its closed
   jobs still running a post-run prompt

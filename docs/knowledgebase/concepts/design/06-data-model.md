@@ -39,7 +39,9 @@ CREATE TABLE agents (
   workdir       TEXT,
   worktree      TEXT,                    -- isolated worktree, or NULL
   state         TEXT NOT NULL DEFAULT 'unknown',
-  desired_state TEXT NOT NULL DEFAULT 'running',   -- running | stopped
+  desired_state TEXT NOT NULL DEFAULT 'running',   -- running | stopped; written by define/spawn/stop/resume/dispatcher launch/idle-stop (D§5.1)
+  idle_stop_s   INTEGER,                           -- seconds idle w/ nothing reserved before the sweeper stops the agent; NULL = never (0009, on-demand)
+  launching     INTEGER,                           -- starting mark: set when a launch is in flight, cleared at a live state or failure, cleared at boot like tasks.hook (0009, on-demand)
   permissions   TEXT NOT NULL DEFAULT 'default',   -- default | accept-edits | yolo
   config        TEXT NOT NULL DEFAULT '{}',
   created_at    INTEGER NOT NULL,
@@ -219,3 +221,9 @@ are frozen once shipped. sqlx checksums the whole file, comments included,
 and refuses to start a database whose applied migration no longer matches.
 Change the schema with a new numbered migration; a test pins every shipped
 checksum (`storage::tests::applied_migrations_are_never_edited`).
+
+On-demand agents ([decision](../../decisions/on-demand-agents.md)) land in
+migration **0009**, the next number after 0008 (`run_claims`):
+`agents.idle_stop_s` (NULL = `never`) and `agents.launching` (the starting
+mark, D§5.2.2). `desired_state` already exists (0001) and needs no
+migration — it is only now written.

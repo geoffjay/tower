@@ -59,3 +59,14 @@ generated:
    self-governance (auto-assign, compaction control) is wanted; the
    [job-queue decision](../../decisions/job-queue.md) already reserves an
    orchestrator role that may absorb this.
+
+10. ~~On-demand agents: define an agent without launching it and start it
+   when a job is due~~ — closed 2026-12-18 by the
+   [on-demand agents decision](../../decisions/on-demand-agents.md)
+   ([concept](../on-demand-agents.md)): define writes the row
+   (`desired_state = 'stopped'`, finally written), the dispatcher starts a
+   stopped target for **every** due reserved job and delivers at `idle`,
+   failed launches charge `max_attempts`, a per-agent `idle_stop_s`
+   (with blocked-hold) stops a settled agent, and direct prompts start
+   then deliver. Phase 8. Item 8's orchestrator may one day pick a
+   definition rather than a running agent; that stays with item 8.

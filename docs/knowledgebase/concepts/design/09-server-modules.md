@@ -52,6 +52,22 @@ the main checkout. `stop --remove` removes the worktree with
 files is kept, and the stop response says so with git's reason.
 `resume`/`continue` relaunch in the worktree.
 
+**Define without launch** ([on-demand agents
+decision](../../decisions/on-demand-agents.md)). The module owns a define
+path in addition to spawn: it writes the agent row with the full launch
+spec (kind, model, args, workdir, worktree, permissions, first prompt
+stored), `desired_state = 'stopped'`, `state = 'dead'` — and starts
+nothing. A defined row is a real agent: it holds reservations, owns
+schedules, can be named by a workflow, and receives direct prompts.
+`stop` without `--remove` also writes `desired_state = 'stopped'`;
+`resume`/`continue` and any dispatcher launch write `running` back. The
+**launch step** — spawn a fresh session for a stopped target, set the
+per-agent `launching` mark first (idempotent against the dispatcher, the
+sweeper, and the prompt paths arriving together), clear it at a live
+state or launch failure, clear at boot what a crash left behind — is
+shared by the tasks dispatcher and the direct-prompt paths. A defined
+agent's worktree is created at its first launch, not at define.
+
 ## 9.3 messaging
 
 Unified message store + delivery. "Delivery" to a human = the message appears
@@ -96,7 +112,21 @@ targets ([§5.2.2](05-core-objects.md): row `idle`/`done`, no open job, no
 post-run prompt, and claimed by no other run — a claimed agent gets only
 its run's jobs) on the agent's `idle`/`done` transition, when its job
 closes, when a run releases it, and each sweep. A manual assign to an
-agent that is not free becomes a reservation. The **scheduler** fires due schedules each sweep
+agent that is not free becomes a reservation. The **launch step**
+([on-demand agents decision](../../decisions/on-demand-agents.md),
+[§5.2.2](05-core-objects.md)) runs before the dispatcher's availability
+check: a due reserved job whose target is `dead` with
+`desired_state = 'stopped'` gets its target started via the sessions
+module's launch step (per-agent `launching` mark, idempotent across
+triggers). **Failure accounting**: a failed launch, or one that never
+reaches a live state before its timeout, charges the reserved job's
+`attempt_count` exactly as a lease expiry — requeue while attempts
+remain, `failed` with `launch_failed` and an inbox item at exhaustion.
+The **idle-stop check** joins the sweeper on the same 10s tick: a live
+agent with `idle_stop_s` set, `idle`/`done`, nothing reserved, no open
+job, idleness past `idle_stop_s` → stop the harness, keep the row
+(`desired_state = 'stopped'`); a `blocked` agent is never idle-stopped
+(blocked-hold). The **scheduler** fires due schedules each sweep
 ([§5.2.2](05-core-objects.md)). The **hooks runner** (`hooks.rs`,
 [§5.2.3](05-core-objects.md)) sends a job's pre-run prompt before its
 delegation and its post-run prompt after the owner closes it. Each
