@@ -73,11 +73,32 @@ pub struct Applied {
 pub async fn apply(state: &AppState, source: &str, now: i64) -> anyhow::Result<Applied> {
     let def = def::parse(source)?;
     for name in def.agent_names() {
-        if crate::inventory::get_agent(state, name).await?.is_none() {
+        let Some(agent) = crate::inventory::get_agent(state, name).await? else {
             return Err(TowerError::invalid(format!(
                 "agent `{name}` not found: spawn it before applying the workflow"
             ))
             .into());
+        };
+        // a node's `model` needs the agent's kind to have a switch
+        // command (D§8.6); an agent map routes to several, so every
+        // node whose agent can reach `agent` is checked
+        for node in def.nodes.iter().filter(|n| n.model.is_some()) {
+            let reaches = match &node.agent {
+                Some(def::AgentRef::Name(a)) => a == &agent.name,
+                Some(def::AgentRef::Mapped(m)) => m.map.values().any(|a| a == &agent.name),
+                None => false,
+            };
+            if reaches
+                && crate::sessions::switch_command(&agent.kind, node.model.as_deref().unwrap())
+                    .is_none()
+            {
+                return Err(TowerError::invalid(format!(
+                    "node `{}`: agent `{}` is kind `{}`, which has no model-switch command \
+                     (drop `model` or use a pi/claude/omp agent)",
+                    node.id, agent.name, agent.kind
+                ))
+                .into());
+            }
         }
     }
     ensure_cursor(state).await?;
@@ -1419,6 +1440,8 @@ impl<'a> Engine<'a> {
                 max_attempts: node.max_attempts,
                 pre_run: node.pre_run.as_deref(),
                 post_run: node.post_run.as_deref(),
+                model: node.model.as_deref(),
+                args: &node.args,
             },
             self.now,
         )

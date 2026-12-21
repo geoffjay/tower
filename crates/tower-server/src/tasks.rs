@@ -296,6 +296,11 @@ pub struct WorkflowJob<'a> {
     pub max_attempts: Option<i64>,
     pub pre_run: Option<&'a str>,
     pub post_run: Option<&'a str>,
+    /// The node's `model`: recorded on the job, switched at delivery when
+    /// it differs from the agent's (#75).
+    pub model: Option<&'a str>,
+    /// The node's `args`: recorded for per-job sessions (#72).
+    pub args: &'a [String],
 }
 
 /// Insert a workflow step's job unless one with its id exists (a step
@@ -309,8 +314,9 @@ pub async fn create_workflow_job(
     let res = sqlx::query(
         "INSERT INTO tasks (id, title, description, state, priority, tags, max_attempts, lease_s,
                             origin, context_id, target_agent_id, pre_run, post_run,
-                            created_at, updated_at)
-         VALUES (?1, ?2, ?3, 'queued', ?4, '[]', ?5, ?6, 'workflow', ?7, ?8, ?9, ?10, ?11, ?11)
+                            model, args, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'queued', ?4, '[]', ?5, ?6, 'workflow', ?7, ?8, ?9, ?10,
+                 ?11, ?12, ?13, ?13)
          ON CONFLICT(id) DO NOTHING",
     )
     .bind(job.id.0.as_str())
@@ -323,6 +329,8 @@ pub async fn create_workflow_job(
     .bind(job.target.0.as_str())
     .bind(crate::hooks::prompt_text(job.pre_run))
     .bind(crate::hooks::prompt_text(job.post_run))
+    .bind(job.model)
+    .bind(serde_json::to_string(job.args)?)
     .bind(now)
     .execute(&state.pool)
     .await?;
@@ -546,7 +554,17 @@ pub async fn dispatch_for(
             Some(s) => format!("schedule:{s}"),
             None => "dispatch".to_string(),
         };
-        if let Some(t) = deliver(state, &TaskId::from(id), &a, None, &by, now).await? {
+        let id = TaskId::from(id);
+        // a job whose model the agent's kind cannot switch is skipped,
+        // not failed: it stays reserved (the refusal is only an error
+        // for an explicit assign, which names it)
+        if let Some(t) = get_task(state, &id).await? {
+            if needs_switch(&a, &t).is_refusal() {
+                tracing::warn!(task = %id, agent = %a.name, "job waits: no model-switch command");
+                continue;
+            }
+        }
+        if let Some(t) = deliver(state, &id, &a, None, &by, now).await? {
             return Ok(Some(t));
         }
         // the agent stopped being free, or this job was just taken: stop / next
@@ -614,6 +632,34 @@ async fn claimed_by(state: &AppState, agent: &AgentId) -> anyhow::Result<Option<
     .fetch_optional(&state.pool)
     .await?;
     Ok(row.map(|(r, w)| (RunId::from(r), w)))
+}
+
+/// What a job's `model` means at delivery against the agent's own (#75):
+/// no switch, a switch command to type (D§8.6), or a refusal — the kind
+/// has no switch command and the model differs.
+pub enum ModelSwitch {
+    None,
+    Switch(String),
+    Refusal,
+}
+
+impl ModelSwitch {
+    pub fn is_refusal(&self) -> bool {
+        matches!(self, ModelSwitch::Refusal)
+    }
+}
+
+pub fn needs_switch(agent: &Agent, task: &Task) -> ModelSwitch {
+    let Some(model) = task.model.as_deref() else {
+        return ModelSwitch::None;
+    };
+    if agent.model.as_deref() == Some(model) {
+        return ModelSwitch::None;
+    }
+    match crate::sessions::switch_command(&agent.kind, model) {
+        Some(cmd) => ModelSwitch::Switch(cmd),
+        None => ModelSwitch::Refusal,
+    }
 }
 
 /// Why a reserved job is not delivered yet (D§5.2.2), for the operator.
@@ -748,12 +794,30 @@ async fn deliver(
     by: &str,
     now: i64,
 ) -> anyhow::Result<Option<Task>> {
+    // A job that needs a model switch the kind cannot type is never
+    // delivered (D§5.2.4): apply refuses it up front; a kind changed
+    // since keeps the job queued instead of typing nothing.
+    let task = get_task(state, id)
+        .await?
+        .ok_or_else(|| TowerError::not_found(format!("task {id} not found")))?;
+    if needs_switch(agent, &task).is_refusal() {
+        return Err(TowerError::conflict(format!(
+            "agent {} ({}) has no model-switch command; the job needs {}",
+            agent.name,
+            agent.kind,
+            task.model.as_deref().unwrap_or_default()
+        ))
+        .into());
+    }
     let res = sqlx::query(&format!(
         "UPDATE tasks SET owner_id = ?1, state = 'assigned',
                 lease_s = COALESCE(?2, lease_s),
                 lease_expires_at = ?3 + COALESCE(?2, lease_s) * 1000,
                 target_agent_id = CASE WHEN target_agent_id = ?1 THEN target_agent_id END,
-                hook = CASE WHEN pre_run IS NOT NULL THEN 'pre' END,
+                hook = CASE
+                    WHEN pre_run IS NOT NULL THEN 'pre'
+                    WHEN model IS NOT NULL AND model <> ?5 THEN 'switch'
+                END,
                 updated_at = ?3
          WHERE id = ?4 AND owner_id IS NULL AND state = 'queued'
            AND EXISTS (SELECT 1 FROM agents a WHERE a.id = ?1 AND a.state IN ('idle','done'))
@@ -765,6 +829,7 @@ async fn deliver(
     .bind(lease_s)
     .bind(now)
     .bind(id.0.as_str())
+    .bind(agent.model.as_deref())
     .execute(&state.pool)
     .await?;
     if res.rows_affected() == 0 {
@@ -1370,6 +1435,12 @@ pub fn row_to_task(r: &sqlx::sqlite::SqliteRow) -> Task {
             .get::<Option<String>, _>("hook")
             .map(parse_enum::<HookPhase>),
         result: result.and_then(|s| serde_json::from_str(&s).ok()),
+        model: r.get("model"),
+        args: {
+            let s: Option<String> = r.get("args");
+            s.and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        },
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     }

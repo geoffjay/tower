@@ -473,6 +473,27 @@ it. Edges fire on an outcome, on `completed` (the default), or on
 an earlier node needs `max_visits` on one of its nodes. A failed step
 with no `failed` edge fails the run and cancels its other open jobs.
 
+A job node can set the model its step runs on and extra harness args:
+
+```toml
+[[nodes]]
+id = "review"
+agent = "curator"
+model = "opus"          # optional: switch the harness to it at delivery
+args = ["--thinking", "high"]  # recorded on the job; applied when
+                              # per-job sessions arrive
+prompt = "Curate yesterday's decisions."
+```
+
+The model belongs to the agent until a node overrides it for one job:
+at delivery tower types the harness's model-switch command (`/model`
+for pi and claude, `/switch` for omp) before the pre-run prompt and the
+delegation, and records the model on the job. A kind with no switch
+command (opencode) fails `apply` naming the node. No `model` — or one
+equal to the agent's — switches nothing. `args` reach a harness only at
+session start, so tower stores them on the job for the per-job-session
+follow-up.
+
 A step that needs no model is an **exec** node: tower runs the command
 (an argv list, never a shell string) on its own host with a timeout, and
 the exit code picks the outcome:

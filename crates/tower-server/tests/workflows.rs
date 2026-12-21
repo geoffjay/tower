@@ -5,9 +5,13 @@
 
 mod common;
 
+use std::future::Future;
+
 use axum::http::StatusCode;
 use serde_json::{json, Value};
-use tower_core::{RunState, StepState, Task, TaskState, TowerError, WorkflowRun, WorkflowStep};
+use tower_core::{
+    HookPhase, RunState, StepState, Task, TaskState, TowerError, WorkflowRun, WorkflowStep,
+};
 use tower_server::{schedules, tasks, workflows};
 
 const T0: i64 = 1_000_000;
@@ -165,6 +169,21 @@ fn reason(e: &anyhow::Error) -> String {
         .as_str()
         .unwrap()
         .to_string()
+}
+
+async fn wait_for<F, Fut>(what: &str, mut done: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !done().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 async fn count_runs(ctx: &common::Ctx, workflow: &str) -> i64 {
@@ -1767,4 +1786,172 @@ async fn a_finished_run_of_a_removed_workflow_still_shows() {
     let shown = workflows::show_run(&ctx.state, &run.id).await.unwrap();
     assert_eq!(shown["steps"].as_array().unwrap().len(), 1);
     assert_eq!(shown["exec"], json!({}));
+}
+
+// ---- per-node model and args (#75) ------------------------------------------
+
+const MODELS: &str = r#"
+name = "models"
+
+[[nodes]]
+id = "collect"
+agent = "scout"
+model = "haiku"
+args = ["--thinking", "low"]
+prompt = "Collect."
+
+[[nodes]]
+id = "curate"
+agent = "scout"
+model = "opus"
+prompt = "Curate."
+
+[[edges]]
+from = "collect"
+to = "curate"
+"#;
+
+#[tokio::test]
+async fn two_nodes_on_one_agent_record_and_switch_their_models() {
+    let ctx = common::boot().await;
+    ctx.spawn_with_model("scout", "omp", Some("sonnet")).await;
+    apply(&ctx, MODELS).await;
+    let run = start(&ctx, "models", json!({})).await;
+
+    // the first job carries its node's model and args; the switch goes
+    // first (D§5.2.4), before the delegation
+    let collect = open_step(&ctx, &run, "collect").await;
+    let j1 = job(&ctx, &collect).await;
+    assert_eq!(j1.model.as_deref(), Some("haiku"));
+    assert_eq!(j1.args, ["--thinking", "low"]);
+    assert_eq!(j1.hook, Some(HookPhase::Switch));
+    wait_for("the haiku switch", || async {
+        !ctx.harness.prompts().is_empty() && ctx.harness.prompts()[0].1 == "/switch haiku"
+    })
+    .await;
+    ctx.harness
+        .set_state("scout", tower_driver::HarnessState::Idle);
+    wait_for("the delegation", || async {
+        ctx.harness.prompts().len() == 2
+    })
+    .await;
+    let second = &ctx.harness.prompts()[1].1;
+    assert!(second.starts_with("Job "), "delegation after the switch");
+    ctx.harness
+        .set_state("scout", tower_driver::HarnessState::Idle);
+    complete(&ctx, &collect, json!({ "summary": "done" })).await;
+
+    // complete → the next node's model switches again
+    let curate = open_step(&ctx, &run, "curate").await;
+    let j2 = job(&ctx, &curate).await;
+    assert_eq!(j2.model.as_deref(), Some("opus"));
+    assert_eq!(j2.args, Vec::<String>::new());
+    wait_for("the opus switch", || async {
+        ctx.harness.prompts().iter().any(|p| p.1 == "/switch opus")
+    })
+    .await;
+    ctx.harness
+        .set_state("scout", tower_driver::HarnessState::Idle);
+    wait_for("the switch to settle", || async {
+        tasks::trail(&ctx.state, &j2.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| {
+                e.kind.as_str() == "task.hook"
+                    && e.payload["phase"] == "switch"
+                    && e.payload["status"] == "done"
+            })
+    })
+    .await;
+    complete(&ctx, &curate, json!({ "summary": "done" })).await;
+    assert_eq!(reload(&ctx, &run).await.state, RunState::Completed);
+    // the trail records both switches, each done
+    for t in [&j1, &j2] {
+        let trail = tasks::trail(&ctx.state, &t.id).await.unwrap();
+        let mut phases: Vec<String> = trail
+            .iter()
+            .filter(|e| e.kind.as_str() == "task.hook" && e.payload["phase"] == "switch")
+            .map(|e| e.payload["status"].as_str().unwrap_or("?").to_string())
+            .collect();
+        phases.sort();
+        assert_eq!(phases, ["done", "running"], "running then done");
+    }
+}
+
+#[tokio::test]
+async fn a_model_equal_to_the_agents_switches_nothing() {
+    let ctx = common::boot().await;
+    ctx.spawn_with_model("scout", "omp", Some("sonnet")).await;
+    let src = r#"
+name = "same"
+[[nodes]]
+id = "a"
+agent = "scout"
+model = "sonnet"
+prompt = "Do it."
+"#;
+    apply(&ctx, src).await;
+    let run = start(&ctx, "same", json!({})).await;
+    let step = open_step(&ctx, &run, "a").await;
+    let j = job(&ctx, &step).await;
+    assert_eq!(j.model.as_deref(), Some("sonnet"));
+    assert_eq!(j.hook, None, "no switch, no pre-run: nothing in flight");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(ctx.harness.prompts().len(), 1, "only the delegation");
+    assert!(ctx.harness.prompts()[0].1.starts_with("Job "));
+}
+
+#[tokio::test]
+async fn apply_refuses_a_node_model_on_a_kind_without_a_switch_command() {
+    let ctx = common::boot().await;
+    ctx.spawn("oc", "opencode").await;
+    let src = r#"
+name = "bad"
+[[nodes]]
+id = "oc-node"
+agent = "oc"
+model = "opus"
+prompt = "Do it."
+"#;
+    let err = workflows::apply(&ctx.state, src, T0).await.unwrap_err();
+    assert!(
+        err.to_string().contains("node `oc-node`"),
+        "names the node: {err}"
+    );
+    assert!(
+        err.to_string().contains("no model-switch command"),
+        "says why: {err}"
+    );
+}
+
+#[tokio::test]
+async fn a_kind_changed_since_apply_keeps_the_job_queued() {
+    let ctx = common::boot().await;
+    // apply passes (kind omp has a switch), then the agent's kind is
+    // swapped by a remove + re-spawn of the same name under opencode
+    ctx.spawn_with_model("scout", "omp", Some("sonnet")).await;
+    let src = r#"
+name = "drift"
+[[nodes]]
+id = "a"
+agent = "scout"
+model = "opus"
+prompt = "Do it."
+"#;
+    apply(&ctx, src).await;
+    tower_server::sessions::stop(&ctx.state, "scout", true)
+        .await
+        .unwrap();
+    ctx.spawn_with_model("scout", "opencode", Some("sonnet"))
+        .await;
+    let run = start(&ctx, "drift", json!({})).await;
+
+    // the step's job stays queued: delivery refuses the switch
+    let step = open_step(&ctx, &run, "a").await;
+    let j = job(&ctx, &step).await;
+    assert_eq!(j.state, TaskState::Queued);
+    assert_eq!(j.owner_id, None);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(ctx.harness.prompts().is_empty(), "nothing was typed");
 }

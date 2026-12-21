@@ -250,6 +250,32 @@ Decision: [job lifecycle prompts](../../decisions/job-lifecycle-hooks.md).
   copy. Emits `schedule.updated {schedule_id, fields, next_run_at}`.
 - Edits are operator-only, like assignment (MCP refuses agent callers).
 
+
+### 5.2.4 Job model and extra args
+
+Added 2026-12-03 (#75): a job may carry `model` and `args`
+(`tasks.model`, `tasks.args`, [§6](06-data-model.md)); a workflow node
+sets them from its own `model` and `args` fields
+([decision: workflows §2](../../decisions/workflows.md#2-node-kinds)).
+
+- **`model`**: the model this job runs on, recorded on the row (the
+  record #73 needs). At delivery, when it differs from the agent row's
+  `model`, tower types the kind's model-switch command into the pane
+  first — before any pre-run prompt and the delegation — using the
+  lifecycle-prompt send-settle-wait sequence ([§5.2.3](#523-lifecycle-prompts-and-editing)),
+  and records it as a `task.hook` event with phase `switch`. A kind with
+  no switch command ([§8.6](08-harness-layer.md)) is refused at `apply`
+  naming the node; a delivery whose agent changed kind underneath keeps
+  the job reserved and answers `conflict` with the reason. Equal or absent
+  `model` means no switch. The switch itself is best effort: a send
+  error or timeout is recorded and the delivery goes on.
+- **`args`**: extra harness flags, stored on the job for the record.
+  They reach a harness only at session start, so with an agent's
+  long-lived session they are inert; per-job sessions (#72) will apply
+  them when they start the job's session.
+- Jobs outside workflows keep neither field set; the agent's own
+  `model` and `args` stand ([§5.1](#51-agent)).
+
 ## 5.3 Message
 
 One row per communication act, any direction:

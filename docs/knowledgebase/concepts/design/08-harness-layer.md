@@ -1,7 +1,7 @@
 ---
 type: Concept
 title: Design §8 — Harness layer
-description: Harness adapter trait, HerdrDriver and TmuxDriver, Claude Code, pi, and opencode specifics, harness discovery and adoption.
+description: Harness adapter trait, HerdrDriver and TmuxDriver, Claude Code, pi, and opencode specifics, harness discovery and adoption, per-kind model-switch commands typed at job delivery.
 tags:
   - design
   - design-s8
@@ -126,3 +126,27 @@ pane. Re-attachment keeps the row's identity (issue #1):
 - `blocked` (a permission prompt) goes to the inbox as a `question`, like
   pi: the approve keystrokes of D§8.2 are claude-only, so the operator
   answers opencode's prompt in herdr.
+
+## 8.6 Switching a harness's model at delivery
+
+A workflow node may set the model its job runs on
+([decision: workflows §2](../../decisions/workflows.md#2-node-kinds)).
+At delivery, when the job's model differs from the agent row's, tower
+types the kind's model-switch command into the pane as a prompt (the
+same send-settle-wait sequence as a pre-run prompt, D§5.2.4), before
+any pre-run prompt and the delegation:
+
+| kind | switch command |
+|---|---|
+| `pi` | `/model <model>` |
+| `claude` | `/model <model>` |
+| `omp` | `/switch <model>` |
+| `opencode` | none (`/models` is an interactive picker; `--model` is a spawn flag) |
+
+The switch is best effort like a lifecycle prompt: a send error or a
+timeout is recorded (`task.hook`, phase `switch`) and the delivery goes
+on — the agent may run its own model. A kind with no switch command
+fails `apply` naming the node, and a delivery whose agent changed kind
+underneath refuses the same way, keeping the job reserved. Per-job
+sessions (#72) replace the typed switch with `--model` at session start
+for kinds that take it at spawn (including opencode, D§8.5).

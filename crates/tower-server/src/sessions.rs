@@ -284,6 +284,18 @@ fn launch_args(kind: &str) -> Vec<String> {
     }
 }
 
+/// The prompt that switches a running harness to `model` (D§8.6, #75):
+/// `None` when the kind has no switch command (opencode's `/models` is
+/// an interactive picker, not a typed one).
+pub fn switch_command(kind: &str, model: &str) -> Option<String> {
+    let cmd = match kind {
+        "pi" | "claude" => "/model",
+        "omp" => "/switch",
+        _ => return None,
+    };
+    Some(format!("{cmd} {model}"))
+}
+
 /// Run git in `dir`: stdout, or an error carrying git's own message.
 fn git(dir: &str, args: &[&str]) -> anyhow::Result<String> {
     let what = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");

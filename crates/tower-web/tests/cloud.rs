@@ -158,6 +158,8 @@ fn job(id: &str, owner: Option<&str>, state: TaskState, lease_in_ms: Option<i64>
         post_run: None,
         hook: None,
         result: None,
+        model: None,
+        args: vec![],
         created_at: NOW - 60_000,
         updated_at: NOW,
     }

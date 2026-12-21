@@ -1,7 +1,7 @@
 ---
 type: Concept
 title: Design §6 — Data model (DDL)
-description: SQLite schema for machines, agents, tasks, schedules, messages, artifacts, workflows, and events; single-writer discipline.
+description: SQLite schema for machines, agents, tasks (with per-job model and args), schedules, messages, artifacts, workflows, and events; single-writer discipline.
 tags:
   - design
   - design-s6
@@ -70,6 +70,8 @@ CREATE TABLE tasks (
   post_run          TEXT,                          -- lifecycle prompt typed after the owner closes the job (0006)
   hook              TEXT,                          -- lifecycle prompt in flight: 'pre' | 'post' | NULL (0006, D§5.2.3)
   result            TEXT,                          -- JSON summary
+  model             TEXT,                          -- model this job runs on: switch at delivery when it differs from the agent's (0009, D§5.2.4)
+  args              TEXT NOT NULL DEFAULT '[]',    -- JSON array: extra harness args recorded for per-job sessions (0009, D§5.2.4)
   created_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL
 );

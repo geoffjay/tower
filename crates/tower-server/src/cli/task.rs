@@ -478,9 +478,19 @@ fn print_show(v: &Value, names: &HashMap<String, String>, now: i64) {
             print_text(label, text);
         }
     }
+    if let Some(m) = t["model"].as_str() {
+        println!("  model    {m}");
+    }
+    if let Some(a) = t["args"].as_array() {
+        let a: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+        if !a.is_empty() {
+            println!("  args     {}", a.join(" "));
+        }
+    }
     match t["hook"].as_str() {
         Some("pre") => println!("  hook     pre-run prompt running (lease paused)"),
         Some("post") => println!("  hook     post-run prompt running (owner busy)"),
+        Some("switch") => println!("  hook     model switch running (lease paused)"),
         _ => {}
     }
     if !t["result"].is_null() {
@@ -558,18 +568,25 @@ pub fn edited_fields(fields: &Value) -> String {
         .join(", ")
 }
 
-/// `task.hook`: `pre-run prompt sent` / `… done` / `… failed: why`.
+/// `task.hook`: `pre-run prompt sent` / `… done` / `… failed: why`, and
+/// `model switch …` for the delivery-time switch (#75).
 pub fn hook_line(p: &Value) -> String {
     let phase = match p["phase"].as_str() {
         Some("post") => "post-run",
+        Some("switch") => "model switch",
         _ => "pre-run",
     };
+    let noun = if p["phase"] == "switch" {
+        ""
+    } else {
+        " prompt"
+    };
     match (p["status"].as_str(), p["error"].as_str()) {
-        (Some("running"), _) => format!("{phase} prompt sent"),
-        (Some("done"), _) => format!("{phase} prompt done"),
-        (Some(s), Some(e)) => format!("{phase} prompt {s}: {e}"),
-        (Some(s), None) => format!("{phase} prompt {s}"),
-        (None, _) => format!("{phase} prompt"),
+        (Some("running"), _) => format!("{phase}{noun} sent"),
+        (Some("done"), _) => format!("{phase}{noun} done"),
+        (Some(s), Some(e)) => format!("{phase}{noun} {s}: {e}"),
+        (Some(s), None) => format!("{phase}{noun} {s}"),
+        (None, _) => format!("{phase}{noun}"),
     }
 }
 

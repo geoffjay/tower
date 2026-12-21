@@ -138,6 +138,15 @@ pub struct Node {
     pub lease_s: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_attempts: Option<i64>,
+    /// Job nodes only: the model this job runs on. At delivery, when it
+    /// differs from the agent row's model, tower types the kind's
+    /// model-switch command first (D§8.6; issue #75).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Job nodes only: extra harness args recorded on the job; applied
+    /// when per-job sessions start them (#72). Not templates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
     /// Exec nodes only: the argv (never a shell string); every element is a
     /// template.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -444,6 +453,20 @@ impl Definition {
         if n.lease_s.is_some_and(|s| s <= 0) || n.max_attempts.is_some_and(|m| m < 1) {
             return Err(at("lease_s must be > 0 and max_attempts >= 1".into()));
         }
+        if let Some(m) = &n.model {
+            if m.trim().is_empty() {
+                return Err(at("model must not be empty".into()));
+            }
+            if m.contains("{{") {
+                return Err(at("model must not be a template".into()));
+            }
+        }
+        if let Some(a) = n.args.iter().find(|a| a.trim().is_empty()) {
+            return Err(at(format!("args must not hold a blank flag ({a:?})")));
+        }
+        if n.args.iter().any(|a| a.contains("{{")) {
+            return Err(at("args must not hold templates".into()));
+        }
         check_template(prompt, scope).map_err(|e| at(format!("prompt: {e}")))?;
         Ok(())
     }
@@ -589,6 +612,8 @@ fn validate_exec_node(n: &Node, scope: &Scope) -> Result<(), String> {
         ("lease_s", n.lease_s.is_some()),
         ("max_attempts", n.max_attempts.is_some()),
         ("priority", n.priority.is_some()),
+        ("model", n.model.is_some()),
+        ("args", !n.args.is_empty()),
     ];
     if let Some((field, _)) = job_only.iter().find(|(_, set)| *set) {
         let hint = if *field == "outcomes" {
@@ -900,6 +925,8 @@ to = "aggregate"
             "lease_s = 60",
             "max_attempts = 2",
             "priority = 1",
+            "model = \"opus\"",
+            "args = [\"--smol\"]",
         ] {
             let name = field.split(' ').next().unwrap();
             assert!(
@@ -927,6 +954,29 @@ to = "aggregate"
         assert!(err(no_agent).contains("node `a`: a job node needs an `agent`"));
         let no_prompt = "name = \"w\"\n[[nodes]]\nid = \"a\"\nagent = \"x\"\n";
         assert!(err(no_prompt).contains("node `a`: a job node needs a `prompt`"));
+    }
+
+    #[test]
+    fn job_nodes_take_model_and_args_but_not_templates() {
+        let def = parse(&with("model = \"opus\"\nargs = [\"--thinking\", \"high\"]")).unwrap();
+        let a = def.node("a").unwrap();
+        assert_eq!(a.model.as_deref(), Some("opus"));
+        assert_eq!(a.args, ["--thinking", "high"]);
+        // round-trips through the stored JSON like every field
+        let json = serde_json::to_string(&def).unwrap();
+        assert_eq!(serde_json::from_str::<Definition>(&json).unwrap(), def);
+        for (fields, want) in [
+            ("model = \" \"", "model must not be empty"),
+            ("model = \"{{ input.x }}\"", "model must not be a template"),
+            ("args = [\"--x\", \"\"]", "args must not hold a blank flag"),
+            ("args = [\"{{ input.x }}\"]", "args must not hold templates"),
+        ] {
+            assert!(
+                err(&with(fields)).contains(want),
+                "{fields}: {}",
+                err(&with(fields))
+            );
+        }
     }
 
     #[test]

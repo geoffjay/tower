@@ -91,6 +91,8 @@ pub fn task(id: &str, title: &str, state: TaskState) -> Task {
         post_run: None,
         hook: None,
         result: None,
+        model: None,
+        args: vec![],
         created_at: NOW - 300_000,
         updated_at: NOW - 60_000,
     }

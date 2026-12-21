@@ -1,5 +1,6 @@
 //! Round-trip serde tests for core wire shapes (plan T2.1).
 
+use serde_json::json;
 use tower_core::*;
 
 #[test]
@@ -58,16 +59,22 @@ fn task_queue_fields_roundtrip() {
         post_run: None,
         hook: Some(HookPhase::Pre),
         result: None,
+        model: Some("opus".into()),
+        args: vec!["--smol".into()],
         created_at: 1,
         updated_at: 2,
     };
     let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v["state"], "input-required");
     assert_eq!(v["hook"], "pre");
+    assert_eq!(v["model"], "opus");
+    assert_eq!(v["args"], json!(["--smol"]));
     let back: Task = serde_json::from_value(v).unwrap();
     assert_eq!(back.owner_id, t.owner_id);
     assert_eq!(back.pre_run.as_deref(), Some("/compact"));
     assert_eq!(back.hook, Some(HookPhase::Pre));
+    assert_eq!(back.model.as_deref(), Some("opus"));
+    assert_eq!(back.args, t.args);
 }
 
 #[test]
