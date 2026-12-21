@@ -22,7 +22,7 @@ generated:
 ```
 tower ps [-m]                       # agents table w/ state glyphs
 tower spawn <name> --kind claude [--workdir .] [--worktree] [--prompt "..."] [--model <id>] [--arg <flag>]...
-tower spawn --name foo              # from ~/.config/tower/agents/foo/ (PROMPT.md + config.toml)
+tower define <name>               # define an agent without launching it (D§5.1; the spawn flags, no start: desired_state = stopped, state = dead; --idle-stop <s|never>; --name <definition> from ~/.config/tower/agents/)
 tower read <name> [--source visible] [--format ansi]
 tower stream <name>                 # attach to SSE output (like tail -f)
 tower stop <name> [--remove]
@@ -85,3 +85,13 @@ asks only when to deliver: when the agent is free, or not before a time.
 
 For blocked-agent inbox messages, the human `tower inbox` summary also prints
 the captured pane context, so the question is visible without opening the TUI.
+
+**Define, then let the work start it.** `tower define <name>` takes
+everything `spawn` takes plus `--idle-stop <s|never>` and writes the row
+without a launch — `desired_state = 'stopped'`, `state = 'dead'`
+([decision](../../decisions/on-demand-agents.md)). The first job
+reserved for it (workflow step, schedule firing, manual reservation) or
+the first direct prompt starts it. `tower ps` shows defined agents with
+their desired state; `tower stop` on a live agent now also says "stay
+down" (`desired_state = 'stopped'`). The verb shape is recorded as an
+amendment in [docs/getting-started.md](../../../getting-started.md).

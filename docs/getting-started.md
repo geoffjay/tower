@@ -183,6 +183,29 @@ still works. For anything beyond that, repeatable fleets are a shell
 script, spawn from code over `/v1` / MCP, or let an agent build one with
 `/tower-deploy` (§10). (Declarative fleet files are a backlog item; see plans.)
 
+### Define without launching (amendment, 2026-12-18)
+
+`tower define` writes the agent row without starting anything — the spawn
+flags, plus `--idle-stop <s|never>`:
+
+```console
+$ tower define indexer --kind pi --workdir ~/Projects/example --worktree --idle-stop 300
+defined indexer
+  id       01J9Y2A...
+  kind     pi
+  state    defined (desired: stopped)
+```
+
+The row is a real agent: jobs reserved for it (workflow steps, schedule
+firings, manual reservations), schedules it owns, and prompts you send it
+all start it — the dispatcher launches it (a fresh session) and delivers
+at `idle`. After its work settles, with nothing else reserved and no open
+job, it stops itself after `idle_stop_s` of idleness (`--idle-stop never`
+keeps it always on, the default; `0` stops the moment work settles; a
+blocked agent is never stopped — its question waits for you). `tower stop`
+on a running agent now also means "stay down" until work arrives.
+([on-demand decision](knowledgebase/decisions/on-demand-agents.md))
+
 ## 5. Talk to agents
 
 ```console
@@ -720,6 +743,7 @@ it to run outside the sandbox.
 | `tower doctor` | preflight: herdr, harnesses and their herdr integrations, server |
 | `tower ps [--json]` | list agents with live states |
 | `tower spawn NAME --kind K [--workdir D] [--worktree] [--adopt]` | create/adopt an agent |
+| `tower define NAME --kind K [--workdir D] [--worktree] [--idle-stop S\|never]` | write the agent row without launching; the first reserved job or prompt starts it |
 | `tower prompt NAME 'text' [--wait]` | send work |
 | `tower stream NAME` / `tower read NAME` | live output / snapshot read |
 | `tower interrupt NAME` / `tower stop NAME` | ctrl+c / end session (seat survives) |

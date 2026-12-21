@@ -50,6 +50,7 @@ are recorded as amendments there first, then implemented.
 | [Phase 5 — Multi-machine](phase-5-multi-machine.md) | Multi-machine | phase 2 | not started |
 | [Phase 6 — A2A edge](phase-6-a2a-edge.md) | A2A edge | phase 2 | not started |
 | [Phase 7 — Workflows](phase-7-workflows.md) | Workflows | phase 2b, phase 2d | **complete** (2026-11-04) |
+| [Phase 8 — On-demand agents](phase-8-on-demand-agents.md) | On-demand agents | phase 2b, phase 7 | not started |
 
 ## Dependency graph
 
@@ -58,7 +59,7 @@ phase-1 ──► phase-2 ──► phase-2b ──► phase-2c ──┬──�
                              │                 ├──► phase-4 (web UI)
                              │                 ├──► phase-5 (multi-machine)
                              │                 └──► phase-6 (A2A edge)
-                             └──► phase-2d (lifecycle + editing; needs phase-3's TUI) ──► phase-7 (workflows)
+                             └──► phase-2d (lifecycle + editing; needs phase-3's TUI) ──► phase-7 (workflows) ──► phase-8 (on-demand agents)
 ```
 
 Phases 3–6 are parallelizable after phase 2, though recommended order is
@@ -77,6 +78,11 @@ Phase 7 (workflows) builds on 2b's reserved delivery and schedules and on
 2d's job lifecycle. It does not depend on 2c: its result contract covers
 workflow jobs only. It took migration 0007, so 2c's migrations are 0008
 and 0009.
+
+Phase 8 (on-demand agents) builds on 2b's reserved delivery and on phase
+7's workflows — its launch step composes in front of the ordinary
+dispatcher, so a workflow job for a defined agent is just a reserved job.
+It takes migration 0009, so 2c's migrations move to 0010 and 0011.
 
 ## Cross-cutting rules (all phases)
 
